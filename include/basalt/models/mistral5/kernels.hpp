@@ -18,7 +18,7 @@ constexpr int kRows = 16;            ///< rows of a decode window
 constexpr int kBatchCap = 128;       ///< rows of a batch window (every running slot's window side by side) at most
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
-constexpr int kSdsaMaxHeads = 16;    ///< its query heads
+constexpr int kSdsaMaxHeads = 32;    ///< its query heads (16 Nano, 32 Flash)
 constexpr int kIdxDim = 128;         ///< the indexer's head width
 constexpr int kIdxMaxHeads = 8;      ///< its heads at most
 constexpr int kGdpK = 128;           ///< the DeltaProduct's key width
@@ -111,6 +111,14 @@ struct PeerChain {
 };
 /// Main card: stores ids [rows * k] and x [rows][width] into the peer and raises its flag for the layer.
 void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int rows, int k, int width, void* stream);
+/// Splits top-k expert ids [pairs] into main-card and peer-card arrays (-1 for pairs handled by the other card).
+void split_peer_ids(const int32_t* ids, const uint8_t* is_peer, int pairs, int32_t* ids_main, int32_t* ids_peer, void* stream);
+struct PeerIdOut {
+    int32_t* main_ids = nullptr;
+    int32_t* peer_ids[8] = {};
+};
+/// Partition routed expert ids by owner_tab[e] (0 = main card, 1..n_peers = peer 0..n_peers-1; other entries set to -1).
+void split_owner_ids(const int32_t* ids, const uint8_t* owner_tab, int pairs, int n_peers, PeerIdOut out, void* stream);
 /// Main card: waits for the peer's flag of the layer's last send (the last layer's, once the window is done). With `warm`,
 /// more blocks pull `warm_bytes` from it into L2 while the flag is awaited (the next weights to read).
 void peer_wait(const PeerLink& link, void* stream, const void* warm = nullptr, size_t warm_bytes = 0);
@@ -142,6 +150,7 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
 struct GdpShape {
     int heads = 24, n = 3;    ///< heads, Householder steps a token
     int conv = 4;             ///< the causal convolution's taps
+    float decay_lower_bound = -1e30f;   ///< lower clamp on log-decay exponent (-20.0 for Flash)
     int q_cols() const { return heads * kGdpK; }
     int k_cols() const { return heads * n * kGdpK; }
     int v_cols() const { return heads * n * kGdpV; }

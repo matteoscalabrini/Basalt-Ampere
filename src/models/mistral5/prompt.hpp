@@ -99,6 +99,8 @@ public:
     /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// Waits on `st` for the peer GPU's routed experts of layer `l` (when peer-GPU prefill is active).
+    void join_peer(int l, cudaStream_t st);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -106,6 +108,7 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
+    void issue_slice(int gi);
     cudaError_t alloc_all();
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
@@ -134,6 +137,7 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    int slice_size_ = 0;   // 0: full-layer 2-layer staging; >0: streaming slices of slice_size_ experts
     struct Staged {
         int k;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
@@ -154,6 +158,53 @@ private:
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    std::vector<std::vector<Staged>> slice_ram_;     // [l * ns + s] experts copied per slice when slice_size_ > 0
+    void issue_list(const std::vector<Staged>& list, int b);
+    static constexpr int kPeerSlice = 8;
+    static constexpr int kMaxPeerRing = 6;
+    static constexpr int kMaxPeers = 8;
+    struct PeerSlice {
+        int layer = 0;
+        int e0 = 0;
+        int cnt = 0;
+        std::vector<Staged> list;
+    };
+    struct PeerPrefill {
+        int device = -1;
+        cudaStream_t st = nullptr;
+        cudaStream_t copy_st = nullptr;
+        cudaEvent_t done = nullptr;
+        cudaEvent_t copied[kMaxPeerRing] = {};
+        cudaEvent_t done_slot[kMaxPeerRing] = {};
+        uint8_t* staging = nullptr;
+        int ring_n = 0;
+        void* xq_lat = nullptr;
+        int32_t* ids = nullptr;
+        ExpertBufs eb{};
+        const void** up_ptrs = nullptr;
+        const void** dn_ptrs = nullptr;
+        std::vector<PeerSlice> slices;
+        std::vector<int> layer_slice_beg;
+        std::vector<int> layer_slice_end;
+        std::vector<void*> bufs;
+    };
+    std::vector<PeerPrefill> peer_pf_;
+    std::vector<float> peer_bw_;
+    std::vector<int> main_dev_cnt_;
+    bool peer_pf_on_ = false;
+    bool peer_ram_pf_on_ = false;
+    cudaEvent_t lat_ready_ = nullptr;
+    int32_t* ids_main_ = nullptr;
+    int32_t* ids_peer_ = nullptr;
+    int32_t* ids_peers_[kMaxPeers] = {};
+    uint8_t* is_peer_tab_ = nullptr;
+    uint64_t peer_pf_bytes(int rows) const;
+    bool can_peer_ram_pf(int rows, int min_ring) const;
+    bool open_peer_pf(int rows, const std::vector<const void*>& peer_up, const std::vector<const void*>& peer_dn);
+    bool open_peer_ram_pf(int rows, int min_ring, std::vector<const void*>& main_up, std::vector<const void*>& main_dn,
+                          std::vector<uint8_t>& owner_tab);
+    void issue_peer_slice(int c, int gi);
+    void free_peer_pf();
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     std::vector<float*> pass_streams_;

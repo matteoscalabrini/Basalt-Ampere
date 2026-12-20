@@ -199,7 +199,7 @@ __global__ void gdp_conv_commit_kernel(const float* __restrict__ in, int64_t ld,
 constexpr int kPrepThreads = 256;
 __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restrict__ conv, float* __restrict__ ab, int64_t ld_ab,
                                                                 const float* __restrict__ a_log, const float* __restrict__ dt_bias,
-                                                                int heads, int n) {
+                                                                int heads, int n, float decay_lb) {
     bk::pdl_wait();
     const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int qc = heads * kGdpK, kc = heads * n * kGdpK, cols = qc + kc + heads * n * kGdpV;
@@ -219,7 +219,7 @@ __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restric
     float* abr = ab + (size_t) r * ld_ab;
     for (int i = threadIdx.x; i < heads * (1 + n); i += kPrepThreads) {
         const float x = abr[i];
-        abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+        abr[i] = i < heads ? expf(fmaxf(-expf(a_log[i]) * softplusf(x + dt_bias[i]), decay_lb)) : 1.0f / (1.0f + expf(-x));
     }
 }
 
@@ -241,7 +241,7 @@ __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, in
                                               const float* __restrict__ state, int cols, int taps, float* __restrict__ out,
                                               float* __restrict__ in_copy, const float* ab_in, float* ab, int64_t ld_ab,
                                               const float* __restrict__ a_log, const float* __restrict__ dt_bias, int heads,
-                                              int n, int r, int vec, float* v) {
+                                              int n, float decay_lb, int r, int vec, float* v) {
     const int t = threadIdx.x;
     const int nvec = cols / kGdpK;
     if (vec == nvec) {   // the decay and the betas
@@ -249,7 +249,7 @@ __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, in
         float* abr = ab + (size_t) r * ld_ab;
         for (int i = t; i < heads * (1 + n); i += kGdpK) {
             const float x = abi[i];
-            abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+            abr[i] = i < heads ? expf(fmaxf(-expf(a_log[i]) * softplusf(x + dt_bias[i]), decay_lb)) : 1.0f / (1.0f + expf(-x));
         }
         return;
     }
@@ -283,12 +283,12 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __res
                                                               int cols, int taps, float* __restrict__ out,
                                                               float* __restrict__ in_copy, float* __restrict__ ab,
                                                               int64_t ld_ab, const float* __restrict__ a_log,
-                                                              const float* __restrict__ dt_bias, int heads, int n) {
+                                                              const float* __restrict__ dt_bias, int heads, int n, float decay_lb) {
     float wt[kMaxTaps];
     conv_taps(w, cols, taps, blockIdx.x, wt);
     bk::pdl_wait();
     __shared__ float v[kGdpK];
-    conv_prep_row(proj, ld, wt, state, cols, taps, out, in_copy, ab, ab, ld_ab, a_log, dt_bias, heads, n, blockIdx.y, blockIdx.x, v);
+    conv_prep_row(proj, ld, wt, state, cols, taps, out, in_copy, ab, ab, ld_ab, a_log, dt_bias, heads, n, decay_lb, blockIdx.y, blockIdx.x, v);
 }
 
 // gdp_conv_prep for a prompt chunk: a block a 128-column vector of kConvRows consecutive rows, the convolution's taps
@@ -301,7 +301,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const float* 
                                                                    const float* __restrict__ state, int cols, float* __restrict__ out,
                                                                    float* __restrict__ in_copy, float* __restrict__ ab, int64_t ld_ab,
                                                                    const float* __restrict__ a_log, const float* __restrict__ dt_bias,
-                                                                   int heads, int n, int rows) {
+                                                                   int heads, int n, float decay_lb, int rows) {
     bk::pdl_wait();
     __shared__ float v[kGdpK];
     __shared__ float inv_s;
@@ -312,7 +312,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const float* 
             float* abr = ab + (size_t) r * ld_ab;
             for (int i = t; i < heads * (1 + n); i += kGdpK) {
                 const float x = abr[i];
-                abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+                abr[i] = i < heads ? expf(fmaxf(-expf(a_log[i]) * softplusf(x + dt_bias[i]), decay_lb)) : 1.0f / (1.0f + expf(-x));
             }
         }
         return;
@@ -360,7 +360,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* 
                                                                    const float* __restrict__ ab_in, int64_t ld_ab,
                                                                    const float* __restrict__ a_log,
                                                                    const float* __restrict__ dt_bias, int heads, int n,
-                                                                   const GdpSeg* __restrict__ segs, int nseg, GdpOff off) {
+                                                                   float decay_lb, const GdpSeg* __restrict__ segs, int nseg, GdpOff off) {
     float wt[kMaxTaps];
     conv_taps(w, cols, taps, blockIdx.x, wt);
     bk::pdl_wait();
@@ -371,7 +371,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* 
     const GdpSeg sg = segs[k];
     conv_prep_row(proj + (size_t) sg.row0 * ld, ld, wt, sg.conv_state + off.conv_state, cols, taps, sg.rec_conv + off.rec,
                   sg.rec_in + off.rec, ab_in + (size_t) sg.row0 * ld_ab, sg.rec_ab + off.ab, ld_ab, a_log, dt_bias, heads, n,
-                  rg - sg.row0, blockIdx.x, v);
+                  decay_lb, rg - sg.row0, blockIdx.x, v);
 }
 
 // The inputs of one row for one (head, value row) warp, in registers.
@@ -680,6 +680,138 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
         *reinterpret_cast<float4*>(orow + (c * 8 + part) * 4) = make_float4(s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
 }
 
+#else
+// sm_80..89 prompt DeltaProduct scan: 4-stage cp.async ring in shared memory using gdp_gram's precomputed inner products.
+constexpr int kScanStagesSm86 = 4;
+constexpr int kScanRec = 16;
+constexpr int kScanBlkWarps = 4;
+constexpr int kScanRowsWarp = 4;
+constexpr int kScanBlkRows = kScanBlkWarps * kScanRowsWarp;   // 16 value rows / block (128 threads)
+
+__device__ __forceinline__ uint32_t su32_sm86(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void cp_async_16(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(su32_sm86(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp_async_4(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(su32_sm86(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+template <int kPending>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(kPending) : "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void load_scan_row_sm86(float* dst, const float* __restrict__ conv, const float* __restrict__ ab,
+                                                   int64_t ld_ab, int r, int h, int v0, int heads, int qc, int kc, int cols) {
+    constexpr int REC = kGdpK * (1 + N);
+    constexpr int VOFF = REC + kScanRec;
+    constexpr int kQK4 = (kGdpK * (1 + N)) / 4;   // 32*(1+N) float4s
+    constexpr int kV4 = (N * kScanBlkRows) / 4;   // 4*N float4s
+    const float* cr = conv + (size_t) r * cols;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < kQK4; i += kScanBlkWarps * 32) {
+        const float* src = i < 32 ? (cr + (size_t) h * kGdpK + i * 4)
+                                  : (cr + qc + (size_t) h * N * kGdpK + (i - 32) * 4);
+        cp_async_16(dst + i * 4, src);
+    }
+    if (tid < kV4) {
+        const int j = tid >> 2, c = tid & 3;
+        cp_async_16(dst + VOFF + tid * 4, cr + qc + kc + ((size_t) h * N + j) * kGdpV + v0 + c * 4);
+    }
+    if (tid >= 64 && tid < 64 + kScanRec) {
+        const int i = tid - 64;
+        cp_async_4(dst + REC + i, ab + (size_t) r * ld_ab + (size_t) heads * (1 + N) + (size_t) h * kScanRec + i);
+    }
+}
+
+template <int N>
+__global__ void __launch_bounds__(kScanBlkWarps * 32) gdp_scan_prompt_sm86_kernel(
+    const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab, const float* __restrict__ state,
+    float* __restrict__ state_out, int rows, int heads, float* __restrict__ out) {
+    constexpr int RS = kGdpK * (1 + N) + kScanRec + N * kScanBlkRows;
+    constexpr int REC = kGdpK * (1 + N), VOFF = REC + kScanRec;
+    static_assert(1 + N + N * (N - 1) / 2 + N <= kScanRec && RS % 4 == 0, "a row's staging");
+    extern __shared__ __align__(16) float stage[];
+    bk::pdl_wait();
+    const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5, part = lane & 7, rl = lane >> 3;
+    const int h = blockIdx.x / (kGdpV / kScanBlkRows), v0 = (blockIdx.x % (kGdpV / kScanBlkRows)) * kScanBlkRows;
+    const int qc = heads * kGdpK, kc = heads * N * kGdpK;
+    const int cols = qc + kc + heads * N * kGdpV;
+    const int vl = wl * kScanRowsWarp + rl, v = v0 + vl;
+    const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
+    float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
+    float s[16];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float4 t = *reinterpret_cast<const float4*>(srow + (c * 8 + part) * 4);
+        s[4 * c] = t.x, s[4 * c + 1] = t.y, s[4 * c + 2] = t.z, s[4 * c + 3] = t.w;
+    }
+#pragma unroll
+    for (int p = 0; p < kScanStagesSm86 - 1; ++p) {
+        if (p < rows) load_scan_row_sm86<N>(stage + (size_t) p * RS, conv, ab, ld_ab, p, h, v0, heads, qc, kc, cols);
+        cp_async_commit();
+    }
+    const float qscale = 1.0f / sqrtf((float) kGdpK);
+    for (int r = 0; r < rows; ++r) {
+        const int rp = r + kScanStagesSm86 - 1;
+        if (rp < rows) load_scan_row_sm86<N>(stage + (size_t) (rp % kScanStagesSm86) * RS, conv, ab, ld_ab, rp, h, v0, heads, qc, kc, cols);
+        cp_async_commit();
+        cp_async_wait<kScanStagesSm86 - 1>();
+        __syncthreads();
+        const float* row = stage + (size_t) (r % kScanStagesSm86) * RS;
+        float x[N + 1];
+#pragma unroll
+        for (int j = 0; j <= N; ++j) {
+            float acc = 0.f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float4 k = *reinterpret_cast<const float4*>(row + kGdpK * (j == N ? 0 : 1 + j) + (c * 8 + part) * 4);
+                acc += s[4 * c] * k.x + s[4 * c + 1] * k.y + s[4 * c + 2] * k.z + s[4 * c + 3] * k.w;
+            }
+            x[j] = acc;
+        }
+#pragma unroll
+        for (int off = 4; off >= 1; off >>= 1)
+#pragma unroll
+            for (int j = 0; j <= N; ++j) x[j] += __shfl_xor_sync(0xffffffffu, x[j], off);
+        float sc[kScanRec];
+#pragma unroll
+        for (int i = 0; i < kScanRec / 4; ++i) {
+            const float4 t4 = *reinterpret_cast<const float4*>(row + REC + i * 4);
+            sc[4 * i] = t4.x, sc[4 * i + 1] = t4.y, sc[4 * i + 2] = t4.z, sc[4 * i + 3] = t4.w;
+        }
+        const float decay = sc[0];
+        float d[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            float sk = decay * x[j];
+#pragma unroll
+            for (int i = 0; i < j; ++i) sk += d[i] * sc[1 + N + i * (2 * N - i - 1) / 2 + (j - i - 1)];
+            d[j] = sc[1 + j] * (row[VOFF + j * kScanBlkRows + vl] - sk);
+        }
+        float o = decay * x[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) o += d[j] * sc[1 + N + N * (N - 1) / 2 + j];
+        if (part == 0 && out) out[((size_t) r * heads + h) * kGdpV + v] = o * qscale;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            float a[4] = {s[4 * c] * decay, s[4 * c + 1] * decay, s[4 * c + 2] * decay, s[4 * c + 3] * decay};
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                const float4 k = *reinterpret_cast<const float4*>(row + kGdpK * (1 + j) + (c * 8 + part) * 4);
+                a[0] += d[j] * k.x, a[1] += d[j] * k.y, a[2] += d[j] * k.z, a[3] += d[j] * k.w;
+            }
+            s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+        *reinterpret_cast<float4*>(orow + (c * 8 + part) * 4) = make_float4(s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
+}
 #endif
 
 // A warp per (row, head): kGdpV values, 2 a lane.
@@ -798,7 +930,7 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
         const dim3 grid((unsigned) (cols / kGdpK + 1), (unsigned) ((rows + kConvRows - 1) / kConvRows));
         const auto go = [&](auto kernel) {
             bk::launch_pdl(kernel, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld, w, state, cols, out, in_copy, ab, ld_ab, a_log,
-                           dt_bias, s.heads, s.n, rows);
+                           dt_bias, s.heads, s.n, s.decay_lower_bound, rows);
         };
         switch (s.conv) {
         case 2: go(gdp_conv_prep_rows_kernel<2>); break;
@@ -813,7 +945,7 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
     } else {
         bk::launch_pdl(gdp_conv_prep_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
                        (cudaStream_t) stream, proj, ld, w, state, cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
-                       s.heads, s.n);
+                       s.heads, s.n, s.decay_lower_bound);
     }
     check("gdp_conv_prep");
 }
@@ -825,7 +957,8 @@ void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows,
     if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_prep: 2 to 9 taps");
     const int cols = s.conv_cols();
     bk::launch_pdl(gdp_conv_prep_segs_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
-                   (cudaStream_t) stream, proj, ld, w, cols, s.conv, ab_in, ld_ab, a_log, dt_bias, s.heads, s.n, segs, nseg, off);
+                   (cudaStream_t) stream, proj, ld, w, cols, s.conv, ab_in, ld_ab, a_log, dt_bias, s.heads, s.n,
+                   s.decay_lower_bound, segs, nseg, off);
     check("gdp_conv_prep_segs");
 }
 
@@ -848,7 +981,7 @@ void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const f
               void* stream) {
     if (rows <= 0) return;
     bk::launch_pdl(gdp_prep_kernel, dim3(rows), dim3(kPrepThreads), 0, (cudaStream_t) stream, conv, ab, ld_ab, a_log,
-        dt_bias, s.heads, s.n);
+        dt_bias, s.heads, s.n, s.decay_lower_bound);
     check("gdp_prep");
 }
 
@@ -896,12 +1029,23 @@ void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpSh
 
 void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream) {
-#if BASALT_CUDA_CC < 90
-    gdp_scan(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
-#else
     if (rows <= 0) return;
     const dim3 grid((unsigned) (s.heads * (kGdpV / kScanBlkRows)));
     const cudaStream_t st = (cudaStream_t) stream;
+#if BASALT_CUDA_CC < 90
+    const auto go = [&](auto kernel, int n) {
+        const size_t smem = (size_t) kScanStagesSm86 * (kGdpK * (1 + n) + kScanRec + n * kScanBlkRows) * sizeof(float);
+        bk::launch_pdl(kernel, grid, dim3(kScanBlkWarps * 32), smem, st, conv, ab, ld_ab, state, state_out, rows, s.heads, out);
+    };
+    switch (s.n) {
+    case 1: go(gdp_scan_prompt_sm86_kernel<1>, 1); break;
+    case 2: go(gdp_scan_prompt_sm86_kernel<2>, 2); break;
+    case 3: go(gdp_scan_prompt_sm86_kernel<3>, 3); break;
+    case 4: go(gdp_scan_prompt_sm86_kernel<4>, 4); break;
+    default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
+    }
+    check("gdp_scan_prompt");
+#else
     const auto go = [&](auto kernel, int n) {
         const size_t smem = (size_t) kScanStages * (kGdpK * (1 + n) + kScanRec + n * kScanBlkRows) * sizeof(float) + 2 * kScanStages * 8;
         bk::launch_pdl(kernel, grid, dim3((kScanBlkWarps + 1) * 32), smem, st, conv, ab, ld_ab, state, state_out, rows, s.heads, out);
@@ -923,6 +1067,46 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
         (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq));
     check("gdp_gate_norm");
+}
+
+
+namespace {
+__global__ void split_peer_ids_kernel(const int32_t* __restrict__ ids, const uint8_t* __restrict__ is_peer, int pairs,
+                                      int32_t* __restrict__ ids_main, int32_t* __restrict__ ids_peer) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const int32_t e = ids[i];
+    if (e >= 0 && is_peer[e]) {
+        ids_main[i] = -1;
+        ids_peer[i] = e;
+    } else {
+        ids_main[i] = e;
+        ids_peer[i] = -1;
+    }
+}
+}  // namespace
+
+__global__ void split_owner_ids_kernel(const int32_t* __restrict__ ids, const uint8_t* __restrict__ owner_tab,
+                                       int pairs, int n_peers, PeerIdOut out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const int32_t e = ids[i];
+    const int ow = e >= 0 ? (int) owner_tab[e] : -1;
+    out.main_ids[i] = (ow == 0) ? e : -1;
+    for (int c = 0; c < n_peers; ++c)
+        out.peer_ids[c][i] = (ow == c + 1) ? e : -1;
+}
+
+void split_peer_ids(const int32_t* ids, const uint8_t* is_peer, int pairs, int32_t* ids_main, int32_t* ids_peer, void* stream) {
+    if (pairs <= 0) return;
+    const int blk = 256;
+    split_peer_ids_kernel<<<(pairs + blk - 1) / blk, blk, 0, (cudaStream_t) stream>>>(ids, is_peer, pairs, ids_main, ids_peer);
+}
+
+void split_owner_ids(const int32_t* ids, const uint8_t* owner_tab, int pairs, int n_peers, PeerIdOut out, void* stream) {
+    if (pairs <= 0) return;
+    const int blk = 256;
+    split_owner_ids_kernel<<<(pairs + blk - 1) / blk, blk, 0, (cudaStream_t) stream>>>(ids, owner_tab, pairs, n_peers, out);
 }
 
 }  // namespace basalt::models::mistral5
