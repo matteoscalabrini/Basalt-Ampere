@@ -597,22 +597,40 @@ void ExpertPool::drain_numa(int id, uint32_t /*epoch*/) {
     const int g_ff_r0 = g * g_ff;
     const int w_r0 = (g_ff * lid) / gs;
     const int w_r1 = (g_ff * (lid + 1)) / gs;
-    const size_t up_off_s = (size_t) g_ff * f.gu_row;
+    const bool gateless = f.relu2_cap > 0.f;
+    const size_t gu_row = gateless ? f.up_row : f.gu_row;
+    const size_t up_off_s = (size_t) g_ff * gu_row;
     const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
 
     for (int e = 0; e < n_exp; ++e) {
         const ExpertJobMulti& j = mjobs_[e];
         if (j.numa_dirty != nullptr) {
-            const size_t g_row_off = (size_t) (g_ff_r0 + w_r0) * f.gu_row;
-            const size_t n_gu_b = (size_t) (w_r1 - w_r0) * f.gu_row;
+            const size_t g_row_off = (size_t) (g_ff_r0 + w_r0) * gu_row;
+            const size_t n_gu_b = (size_t) (w_r1 - w_r0) * gu_row;
             uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g]);
-            std::memcpy(dst + (size_t) w_r0 * f.gu_row, j.blob + g_row_off, n_gu_b);
-            std::memcpy(dst + up_off_s + (size_t) w_r0 * f.gu_row, j.blob + f.up_off + g_row_off, n_gu_b);
+            if (gateless) {
+                std::memcpy(dst + (size_t) w_r0 * gu_row, j.blob + f.up_off + g_row_off, n_gu_b);
+            } else {
+                std::memcpy(dst + (size_t) w_r0 * gu_row, j.blob + g_row_off, n_gu_b);
+                std::memcpy(dst + up_off_s + (size_t) w_r0 * gu_row, j.blob + f.up_off + g_row_off, n_gu_b);
+            }
         }
         SplitBufMulti& sb = split_multi_[(size_t) e];
         float* ff_off[MAXT];
         for (int t = 0; t < j.nt; ++t) ff_off[t] = sb.ff[t] + g_ff_r0;
-        mxfp4_256_gu_rows(j.numa_blobs[g], f.gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, w_r0, w_r1);
+        if (gateless) {
+            mxfp4_256_down_rows(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, w_r0, w_r1);
+            const float cap = f.relu2_cap;
+            for (int t = 0; t < j.nt; ++t) {
+                float* row = ff_off[t];
+                for (int r = w_r0; r < w_r1; ++r) {
+                    const float v = std::max(cap * std::tanh(row[r] / cap), 0.f);
+                    row[r] = v * v;
+                }
+            }
+        } else {
+            mxfp4_256_gu_rows(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, w_r0, w_r1);
+        }
     }
 
     if (numa_gu_left_[g].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -633,7 +651,7 @@ void ExpertPool::drain_numa(int id, uint32_t /*epoch*/) {
     const int g_d_r0 = g * g_d;
     const int wd_r0 = (g_d * lid) / gs;
     const int wd_r1 = (g_d * (lid + 1)) / gs;
-    const size_t down_off_s = (size_t) 2 * (size_t) g_ff * f.gu_row;
+    const size_t down_off_s = (size_t) (gateless ? 1u : 2u) * (size_t) g_ff * gu_row;
     for (int e = 0; e < n_exp; ++e) {
         const ExpertJobMulti& j = mjobs_[e];
         if (j.numa_dirty != nullptr) {
