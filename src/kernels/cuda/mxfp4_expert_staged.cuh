@@ -81,9 +81,10 @@ __global__ void __launch_bounds__(256) native_gu_staged_kernel(
     float* dst = is_up ? up : gate;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         __syncthreads();
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;   // only the entry loop commits and waits for the weight copies
         const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + w_off;
         for (int u = lane; u < 102; u += 32) mxfp4_cp_async_ca_16(sw + warp * 1632 + u * 16, src + u * 16);
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += GRP_NC) {
             const int n = min(GRP_NC, e1 - e);
             if (e != e0) __syncthreads();
@@ -126,9 +127,10 @@ __global__ void __launch_bounds__(256) native_down_staged_kernel(const unsigned 
     constexpr int kEntBytes = hb * 36;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         __syncthreads();
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;   // only the entry loop commits and waits for the weight copies
         const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off + (size_t) r * L.d_row;
         for (int u = lane; u < kStDnBytes / 16; u += 32) mxfp4_cp_async_ca_16(wr + u * 16, src + u * 16);
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += GRP_NC) {
             const int n = min(GRP_NC, e1 - e);
             if (e != e0) __syncthreads();   // every warp is done with the entries in shared memory
