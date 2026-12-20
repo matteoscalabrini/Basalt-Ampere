@@ -12,6 +12,39 @@ Fork issues and pull requests: [KurrynDev13/Basalt-Ada](https://github.com/Kurry
   <a href="https://paypal.me/RhymnoOrioque"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
 </p>
 
+## Ampere (`sm_86`) & Multi-Socket NUMA Optimizations (This Fork)
+
+This fork of [AndreasFdev/Basalt-Ampere](https://github.com/AndreasFdev/Basalt-Ampere) (downstream of [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) v0.9.0 and [Basalt](https://github.com/jesdga95/basalt)) adds three targeted performance and portability patches for NVIDIA Ampere (`sm_86`, RTX 3090 / A6000) and multi-socket EPYC/Xeon NUMA servers:
+
+1. **Zero-spill `sm_86` MXFP8 prefill (`src/prefill/moe_mxfp8.cu`):**
+   - Replaces the 4x-unrolled `step<0..3>()` fallback with a non-unrolled `ks = 0..3` loop on `< sm_89`, hoisting A/B E4M3-to-FP16 conversions out of the inner MMA loop (4x fewer conversions) and fusing `kh = 0/1` `mma.sync.m16n8k16` accumulation.
+   - Eliminates `456 B/thread` stack spills (`1,340 B` spill stores + `1,756 B` spill loads -> **`0 B` / `0` spills**), cutting 8k-chunk MXFP8 prefill on RTX 3090 by **17.2x** (`34,287 ms -> 1,996 ms`; `3.9e-7` rel err vs FP64, bitwise identical to unpatched BF16 MMA) and raising DeepSeek-V4.1-Flash prompt read from `~150 pp/s -> ~1,490-1,994 pp/s`.
+2. **Branchless `PRMT` E4M3 conversion on `< sm_89` (`src/kernels/cuda/mx_mma.cuh`, `include/basalt/kernels/narrow_bf16.cuh`):**
+   - Single-`__byte_perm` branchless `e4m3_half_sw` (`0/256` bit mismatches vs IEEE FP16) and 2-`__byte_perm` `e4m3_to_bf16_sw` (`0/256` mismatches), cutting 40-layer `native_mxfp8_mmvq` decode time by **22.8%** (`16.82 ms -> 13.70 ms/step`).
+3. **Opt-in NUMA row-sharded MXFP4 CPU tier + decode bus mode (`src/kernels/cpu/pool.cpp`, `src/core/expert_tier_*.cpp`):**
+   - **`BASALT_NUMA_SHARD=1`**: pins CPU pool workers 1:1 to physical cores per Linux NUMA node (up to 8 nodes, e.g. dual EPYC NPS4), builds an unpinned `MPOL_BIND` row-sharded MXFP4 CPU shadow copy at load (keeping the CUDA-pinned RAM tier contiguous for PCIe DMA), and executes autonomous 2-phase static-sharded `mode_ = 10` with parallel per-node `Q8_0` quantization (**bit-exact `0` diffs vs `mode_ = 8`**, jumping single-miss CPU throughput from `44.5 GB/s -> 193-229 GB/s` and local DRAM from `13.8% -> 88.3%`). Requires enough free RAM to hold a second unpinned copy of the RAM expert tier (e.g. ~556 GiB total RSS for DeepSeek-V4.1-Flash native MXFP4 on 1 TiB RAM).
+   - **`BASALT_BUS_MODE=cpu_only`** (or `no_floor`): bypasses synchronous PCIe `fetch_rows()` stalls during decode when a multi-socket NUMA CPU computes RAM misses faster (`0.10-0.18 ms/layer`) than PCIe transfer (`0.78-1.56 ms`), while keeping asynchronous GPU LRU promotions (`ExpertTier::promote`) and prefill DMA active.
+4. **Ubuntu 22.04 (`binutils 2.38`) build compatibility (`CMakeLists.txt`, `src/kernels/cpu/nvfp4_avx2_vnni.cpp`):**
+   - Guards `-mavxvnniint8` (`vpdpbssd`) so source builds succeed cleanly on Ubuntu 22.04 with GCC 13 + CUDA 13.
+
+### Build & Run Example (RTX 3090 `sm_86` + Multi-Socket NUMA)
+
+```sh
+cmake -B build -G Ninja   -DCMAKE_C_COMPILER=gcc-13 -DCMAKE_CXX_COMPILER=g++-13   -DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS="deepseek41;mistral5"
+cmake --build build --target basalt -j
+
+# Native DeepSeek-V4.1-Flash-1214 (476 GiB pack) on 5x RTX 3090 + dual EPYC 7532 NPS4 (1 TiB DDR4)
+BASALT_NUMA_SHARD=1 BASALT_BUS_MODE=cpu_only numactl --interleave=all ./bin/basalt serve DeepSeek-V4.1-Flash-1214-01.basalt   --gpu all --gpu-mode peer --max-context 1048576 --kv fp16 --ple-io ram --spec 6 --vision dynamic
+```
+
+**Measured on 5x RTX 3090 (1 main + 4 peer) + 2x EPYC 7532 NPS4 (1 TiB DDR4), native DeepSeek-V4.1-Flash-1214 (`1M`, `--kv fp16`, `--spec 6`):**
+- **Sustained warm prose (`5x1000` tok):** `63.8 tok/s` avg (`68.2` peak, DIMMs flat at `53-54 C`)
+- **Coding / structured (`python / refactor / nginx`):** `92.3 / 96.7 / 102.8 tok/s`
+- **Concurrent `bs=2` aggregate:** `73.0 tok/s`
+- **Prefill (`16.4k` / `65.4k` / `261.4k` needles, `--kv fp16`, all PASS):** `1,490` / `1,693` / `1,476 pp tok/s` (`1,994 pp/s` per 8k chunk)
+
+---
+
 ## What Basalt-Ada Adds Over Upstream
 
 - **Native `sm_89` CUDA kernels:** `hc_fused` `cp.async` fast paths, NVFP4/MXFP8/MMQ prefill, wide `Q8_0`/`Q6_K`/`Q5_K`/`Q4_K` decode, `Q6_K` AVX2 CPU offload, and `Q4_1`/`Q4_0` PLE table decode.

@@ -157,7 +157,7 @@ else()
   set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2")
   # -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
   # only its AVX10.2 form encodes, so the assembler refuses it or emits an instruction AVX-512 CPUs do not run.
-  set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
+  set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mno-avx512f")
   set(_isa_avx1_flags "-mavx")
 endif()
 
