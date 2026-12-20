@@ -667,7 +667,10 @@ private:
     size_t numa_shard_stride_ = 0;
     size_t numa_arena_bytes_ = 0;
     uint8_t* numa_arenas_[8] = {};
+    std::vector<uint8_t> numa_dirty_;
     void build_numa_shards();
+    void mark_numa_dirty(int layer, int32_t slot);
+    void sync_numa_slot_if_dirty(int layer, int32_t slot);
     void update_numa_slot(int layer, int32_t slot);
     void free_numa_shards();
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1

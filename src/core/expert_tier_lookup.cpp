@@ -38,7 +38,7 @@ void ExpertTier::apply(const Pending& p) {
         ram_idx_[(size_t) p.layer * n_expert_ + p.out] = p.place;
         spare_[(size_t) p.layer] = ram_idx_[in];
         ram_idx_[in] = -1;
-        update_numa_slot(p.layer, p.place);
+        mark_numa_dirty(p.layer, p.place);
     }
 }
 
@@ -50,7 +50,7 @@ void ExpertTier::apply(const PeerMove& m) {
     ram_idx_[base + m.out] = m.place;
     spare_[(size_t) m.layer] = ram_idx_[base + m.in];
     ram_idx_[base + m.in] = -1;
-    update_numa_slot(m.layer, m.place);
+    mark_numa_dirty(m.layer, m.place);
 }
 
 // A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
@@ -279,6 +279,7 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         if (numa_G_ > 0) {
             const int32_t slot = ram_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) lk.experts[i]];
             if (slot >= 0 && slot < numa_slots_) {
+                sync_numa_slot_if_dirty(layer, slot);
                 const size_t off = ((size_t) layer * (size_t) numa_slots_ + (size_t) slot) * numa_shard_stride_;
                 for (int g = 0; g < numa_G_; ++g) cpu_jobs_[n].numa_blobs[g] = numa_arenas_[g] + off;
             }
@@ -330,6 +331,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
                 if (numa_G_ > 0) {
                     const int32_t slot = ram_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) lk.experts[i]];
                     if (slot >= 0 && slot < numa_slots_) {
+                        sync_numa_slot_if_dirty(layer, slot);
                         const size_t off = ((size_t) layer * (size_t) numa_slots_ + (size_t) slot) * numa_shard_stride_;
                         for (int g = 0; g < numa_G_; ++g) cpu_jobs_[n].numa_blobs[g] = numa_arenas_[g] + off;
                     }

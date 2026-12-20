@@ -223,6 +223,7 @@ void ExpertTier::free_numa_shards() {
     numa_slots_ = 0;
     numa_shard_stride_ = 0;
     numa_arena_bytes_ = 0;
+    numa_dirty_.clear();
 }
 
 void ExpertTier::build_numa_shards() {
@@ -304,11 +305,25 @@ void ExpertTier::build_numa_shards() {
     numa_slots_ = slots;
     numa_shard_stride_ = stride;
     numa_arena_bytes_ = arena_sz;
+    numa_dirty_.assign((size_t) n_layers_ * (size_t) slots, 0);
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     basalt::log::info(s_.area.c_str(),
                       "NUMA shadow tier %.1f GiB across %d nodes (%.1f GiB/node, MPOL_BIND) built in %.2f s",
                       (double) G * (double) arena_sz / 1073741824.0, G, (double) arena_sz / 1073741824.0, sec);
 #endif
+}
+
+void ExpertTier::mark_numa_dirty(int layer, int32_t slot) {
+    if (numa_G_ <= 0 || layer < 0 || layer >= n_layers_ || slot < 0 || slot >= numa_slots_) return;
+    numa_dirty_[(size_t) layer * (size_t) numa_slots_ + (size_t) slot] = 1;
+}
+
+void ExpertTier::sync_numa_slot_if_dirty(int layer, int32_t slot) {
+    if (numa_G_ <= 0 || layer < 0 || layer >= n_layers_ || slot < 0 || slot >= numa_slots_) return;
+    const size_t idx = (size_t) layer * (size_t) numa_slots_ + (size_t) slot;
+    if (!numa_dirty_[idx]) return;
+    update_numa_slot(layer, slot);
+    numa_dirty_[idx] = 0;
 }
 
 void ExpertTier::update_numa_slot(int layer, int32_t slot) {
