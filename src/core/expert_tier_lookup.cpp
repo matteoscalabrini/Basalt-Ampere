@@ -279,9 +279,9 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         if (numa_G_ > 0) {
             const int32_t slot = ram_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) lk.experts[i]];
             if (slot >= 0 && slot < numa_slots_) {
-                sync_numa_slot_if_dirty(layer, slot);
                 const size_t off = ((size_t) layer * (size_t) numa_slots_ + (size_t) slot) * numa_shard_stride_;
                 for (int g = 0; g < numa_G_; ++g) cpu_jobs_[n].numa_blobs[g] = numa_arenas_[g] + off;
+                cpu_jobs_[n].numa_dirty = numa_dirty_ptr(layer, slot);
             }
         }
         cpu_jobs_[n].nt = 1;
@@ -331,9 +331,9 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
                 if (numa_G_ > 0) {
                     const int32_t slot = ram_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) lk.experts[i]];
                     if (slot >= 0 && slot < numa_slots_) {
-                        sync_numa_slot_if_dirty(layer, slot);
                         const size_t off = ((size_t) layer * (size_t) numa_slots_ + (size_t) slot) * numa_shard_stride_;
                         for (int g = 0; g < numa_G_; ++g) cpu_jobs_[n].numa_blobs[g] = numa_arenas_[g] + off;
+                        if (j == start[i]) cpu_jobs_[n].numa_dirty = numa_dirty_ptr(layer, slot);
                     }
                 }
                 ++n;

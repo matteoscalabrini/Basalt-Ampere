@@ -670,8 +670,7 @@ private:
     std::vector<uint8_t> numa_dirty_;
     void build_numa_shards();
     void mark_numa_dirty(int layer, int32_t slot);
-    void sync_numa_slot_if_dirty(int layer, int32_t slot);
-    void update_numa_slot(int layer, int32_t slot);
+    uint8_t* numa_dirty_ptr(int layer, int32_t slot);
     void free_numa_shards();
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss

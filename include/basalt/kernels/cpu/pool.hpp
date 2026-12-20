@@ -50,6 +50,8 @@ struct ExpertJobMulti {
     const NativeFmt* fmt = nullptr;
     /// optional per-NUMA-node row-sharded MXFP4 blobs (populated when BASALT_NUMA_SHARD=1).
     const uint8_t* numa_blobs[8] = {};
+    /// non-null when the NUMA shard slot is dirty from a GPU/peer eviction; workers copy their disjoint rows in parallel.
+    uint8_t* numa_dirty = nullptr;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the

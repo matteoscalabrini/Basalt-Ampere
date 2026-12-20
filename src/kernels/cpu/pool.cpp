@@ -22,6 +22,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels::cpu {
@@ -601,6 +602,13 @@ void ExpertPool::drain_numa(int id, uint32_t /*epoch*/) {
 
     for (int e = 0; e < n_exp; ++e) {
         const ExpertJobMulti& j = mjobs_[e];
+        if (j.numa_dirty != nullptr) {
+            const size_t g_row_off = (size_t) (g_ff_r0 + w_r0) * f.gu_row;
+            const size_t n_gu_b = (size_t) (w_r1 - w_r0) * f.gu_row;
+            uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g]);
+            std::memcpy(dst + (size_t) w_r0 * f.gu_row, j.blob + g_row_off, n_gu_b);
+            std::memcpy(dst + up_off_s + (size_t) w_r0 * f.gu_row, j.blob + f.up_off + g_row_off, n_gu_b);
+        }
         SplitBufMulti& sb = split_multi_[(size_t) e];
         float* ff_off[MAXT];
         for (int t = 0; t < j.nt; ++t) ff_off[t] = sb.ff[t] + g_ff_r0;
@@ -628,6 +636,13 @@ void ExpertPool::drain_numa(int id, uint32_t /*epoch*/) {
     const size_t down_off_s = (size_t) 2 * (size_t) g_ff * f.gu_row;
     for (int e = 0; e < n_exp; ++e) {
         const ExpertJobMulti& j = mjobs_[e];
+        if (j.numa_dirty != nullptr) {
+            const size_t d_row_off = (size_t) (g_d_r0 + wd_r0) * f.d_row;
+            const size_t n_d_b = (size_t) (wd_r1 - wd_r0) * f.d_row;
+            uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g] + down_off_s);
+            std::memcpy(dst + (size_t) wd_r0 * f.d_row, j.blob + f.down_off + d_row_off, n_d_b);
+            if (id == 0) *j.numa_dirty = 0;
+        }
         SplitBufMulti& sb = split_multi_[(size_t) e];
         const void* hqp[MAXT];
         float* out_off[MAXT];

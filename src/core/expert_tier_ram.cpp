@@ -318,33 +318,10 @@ void ExpertTier::mark_numa_dirty(int layer, int32_t slot) {
     numa_dirty_[(size_t) layer * (size_t) numa_slots_ + (size_t) slot] = 1;
 }
 
-void ExpertTier::sync_numa_slot_if_dirty(int layer, int32_t slot) {
-    if (numa_G_ <= 0 || layer < 0 || layer >= n_layers_ || slot < 0 || slot >= numa_slots_) return;
+uint8_t* ExpertTier::numa_dirty_ptr(int layer, int32_t slot) {
+    if (numa_G_ <= 0 || layer < 0 || layer >= n_layers_ || slot < 0 || slot >= numa_slots_) return nullptr;
     const size_t idx = (size_t) layer * (size_t) numa_slots_ + (size_t) slot;
-    if (!numa_dirty_[idx]) return;
-    update_numa_slot(layer, slot);
-    numa_dirty_[idx] = 0;
-}
-
-void ExpertTier::update_numa_slot(int layer, int32_t slot) {
-#if defined(__linux__)
-    if (numa_G_ <= 0 || layer < 0 || layer >= n_layers_ || slot < 0 || slot >= numa_slots_) return;
-    const auto& fl = fmt_[(size_t) layer];
-    const size_t g_ff = (size_t) fl.n_ff / (size_t) numa_G_;
-    const size_t g_d = (size_t) fl.n_embd / (size_t) numa_G_;
-    const size_t gate_b = g_ff * fl.gu_row;
-    const size_t down_b = g_d * fl.d_row;
-    const uint8_t* src = ram_[(size_t) layer] + (size_t) slot * fl.bytes;
-    const size_t off = ((size_t) layer * (size_t) numa_slots_ + (size_t) slot) * numa_shard_stride_;
-    for (int g = 0; g < numa_G_; ++g) {
-        uint8_t* dst = numa_arenas_[g] + off;
-        std::memcpy(dst, src + (size_t) g * gate_b, gate_b);
-        std::memcpy(dst + gate_b, src + fl.up_off + (size_t) g * gate_b, gate_b);
-        std::memcpy(dst + 2 * gate_b, src + fl.down_off + (size_t) g * down_b, down_b);
-    }
-#else
-    (void) layer; (void) slot;
-#endif
+    return numa_dirty_[idx] ? &numa_dirty_[idx] : nullptr;
 }
 
 // Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
