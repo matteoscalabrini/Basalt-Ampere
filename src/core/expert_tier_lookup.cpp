@@ -274,6 +274,13 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
         cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
         cpu_jobs_[n].blob = lk.host[i];
+        if (numa_G_ > 0) {
+            const int32_t slot = ram_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) lk.experts[i]];
+            if (slot >= 0 && slot < cover_) {
+                const size_t off = ((size_t) layer * (size_t) cover_ + (size_t) slot) * numa_shard_stride_;
+                for (int g = 0; g < numa_G_; ++g) cpu_jobs_[n].numa_blobs[g] = numa_arenas_[g] + off;
+            }
+        }
         cpu_jobs_[n].nt = 1;
         cpu_jobs_[n].nact[0] = act_;
         cpu_jobs_[n].out[0] = rows + (size_t) i * (size_t) s_.n_embd;
@@ -318,6 +325,13 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
                 if (n == kMaxJobs) break;
                 cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
                 cpu_jobs_[n].blob = lk.host[i];
+                if (numa_G_ > 0) {
+                    const int32_t slot = ram_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) lk.experts[i]];
+                    if (slot >= 0 && slot < cover_) {
+                        const size_t off = ((size_t) layer * (size_t) cover_ + (size_t) slot) * numa_shard_stride_;
+                        for (int g = 0; g < numa_G_; ++g) cpu_jobs_[n].numa_blobs[g] = numa_arenas_[g] + off;
+                    }
+                }
                 ++n;
             }
             kernels::cpu::ExpertJobMulti& jb = cpu_jobs_[n - 1];
@@ -699,6 +713,15 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // on cold first misses so they offload the CPU without evicting warm VRAM slots; repeat misses still admit.
     const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
     int left = core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
+    static const int bus_mode = []() -> int {
+        const char* v = std::getenv("BASALT_BUS_MODE");
+        if (!v) return 0;
+        if (std::strcmp(v, "cpu_only") == 0) return 1;
+        if (std::strcmp(v, "no_floor") == 0) return 2;
+        return 0;
+    }();
+    if (bus_mode == 1) left = 0;
+    else if (bus_mode == 2 && bus_share_[regime].load(std::memory_order_relaxed) <= 0.16f) left = 0;
     // A layer that sends every pinned miss over the bus pairs no CPU batch with it, so finish_cpu learns nothing and the
     // share freezes. Every 32nd such layer keeps its smallest miss on the CPU (near-zero overhead) to re-probe the split.
     if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;

@@ -48,6 +48,8 @@ struct ExpertJobMulti {
     const void* nact[MAXT] = {};
     /// optional per-job format override for v8 per-expert layers (falls back to batch format when null).
     const NativeFmt* fmt = nullptr;
+    /// optional per-NUMA-node row-sharded MXFP4 blobs (populated when BASALT_NUMA_SHARD=1).
+    const uint8_t* numa_blobs[8] = {};
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
@@ -138,6 +140,12 @@ public:
     bool split_by_groups(const std::vector<std::vector<int>>& groups);
     static constexpr int kMaxGroups = 4;
     int groups() const { return n_groups_; }
+    /// Number of NUMA node groups active when BASALT_NUMA_SHARD=1 (0 when inactive).
+    int numa_groups() const { return numa_G_; }
+    /// Kernel NUMA node ID for NUMA group g (0 <= g < numa_groups()).
+    int numa_node_id(int g) const { return (g >= 0 && g < numa_G_) ? numa_node_id_[g] : -1; }
+    /// First pinned physical CPU of NUMA group g (for pinning shard builder threads).
+    int numa_first_cpu(int g) const { return (g >= 0 && g < numa_G_) ? numa_first_cpu_[g] : -1; }
     /// The group of the processor the calling thread runs on (0 without split_by_groups).
     int group_here() const;
     /// Warming (with split_by_groups): byte ranges read into the caches of the group that computes them, by the parked
@@ -352,6 +360,17 @@ private:
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
+    // 8-node NPS4 static-sharded NUMA fast path (mode_ = 10, opt-in via BASALT_NUMA_SHARD=1)
+    static constexpr int kMaxNuma = 8;
+    int numa_G_ = 0;
+    int numa_node_id_[kMaxNuma] = {};
+    int numa_first_cpu_[kMaxNuma] = {};
+    int numa_gsize_arr_[kMaxNuma] = {};
+    std::vector<int> numa_group_, numa_lid_, numa_gsize_;
+    struct alignas(64) NumaCounter { std::atomic<int> v{0}; };
+    NumaCounter numa_gu_left_[kMaxNuma];
+    alignas(64) std::atomic<int> numa_nodes_ready_{0};
+    void drain_numa(int id, uint32_t epoch);
 };
 
 }  // namespace basalt::kernels::cpu

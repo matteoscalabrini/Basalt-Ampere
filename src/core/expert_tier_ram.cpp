@@ -1,6 +1,18 @@
 // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/ggml/ggml.h"
+#if defined(__linux__)
+#include <cstdlib>
+#include <cstring>
+#include <linux/mempolicy.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <thread>
+#include <unistd.h>
+#endif
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
@@ -194,7 +206,106 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    build_numa_shards();
     return true;
+}
+
+void ExpertTier::free_numa_shards() {
+#if defined(__linux__)
+    for (int g = 0; g < 8; ++g) {
+        if (numa_arenas_[g] != nullptr && numa_arena_bytes_ > 0) {
+            munmap(numa_arenas_[g], numa_arena_bytes_);
+            numa_arenas_[g] = nullptr;
+        }
+    }
+#endif
+    numa_G_ = 0;
+    numa_shard_stride_ = 0;
+    numa_arena_bytes_ = 0;
+}
+
+void ExpertTier::build_numa_shards() {
+#if defined(__linux__)
+    const char* env = std::getenv("BASALT_NUMA_SHARD");
+    if (!env || env[0] != '1') return;
+    if (!pool_ || pool_->numa_groups() < 2 || homes_.file != 0 || cover_ <= 0 || !fmt_at_.empty() || fmt_.empty()) return;
+    const int G = pool_->numa_groups();
+    if (G > 8) return;
+    const auto& f0 = fmt_[0];
+    if (f0.gu_type != GGML_TYPE_MXFP4 || f0.d_type != GGML_TYPE_MXFP4 || f0.d_act != GGML_TYPE_Q8_0 ||
+        f0.n_ffk != f0.n_ff || (f0.n_ff % G != 0) || ((f0.n_ff / G) % 32 != 0) || (f0.n_embd % G != 0))
+        return;
+    for (int l = 0; l < n_layers_; ++l) {
+        const auto& fl = fmt_[(size_t) l];
+        if (ram_[(size_t) l] == nullptr || ram_compact_[(size_t) l] != 0 ||
+            fl.gu_type != f0.gu_type || fl.d_type != f0.d_type || fl.d_act != f0.d_act ||
+            fl.n_ff != f0.n_ff || fl.n_embd != f0.n_embd || fl.gu_row != f0.gu_row || fl.d_row != f0.d_row)
+            return;
+    }
+    const size_t g_ff = (size_t) f0.n_ff / (size_t) G;
+    const size_t g_d = (size_t) f0.n_embd / (size_t) G;
+    const size_t gate_b = g_ff * f0.gu_row;
+    const size_t down_b = g_d * f0.d_row;
+    const size_t raw_shard = 2 * gate_b + down_b;
+    const size_t stride = (raw_shard + 63u) & ~size_t(63u);
+    const size_t total_slots = (size_t) n_layers_ * (size_t) cover_;
+    const size_t raw_arena = total_slots * stride;
+    const size_t arena_sz = (raw_arena + (2ull << 20) - 1) & ~((size_t)(2ull << 20) - 1);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> builders;
+    builders.reserve((size_t) G);
+    for (int g = 0; g < G; ++g) {
+        builders.emplace_back([&, g] {
+            const int pin_cpu = pool_->numa_first_cpu(g);
+            if (pin_cpu >= 0) {
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                CPU_SET(pin_cpu, &set);
+                pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+            }
+            const int nd = pool_->numa_node_id(g);
+            void* p = mmap(nullptr, arena_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) { ok.store(false); return; }
+            madvise(p, arena_sz, MADV_HUGEPAGE);
+            unsigned long mask = 1ul << nd;
+            if (syscall(__NR_mbind, p, arena_sz, MPOL_BIND, &mask, 64, MPOL_MF_STRICT) != 0) {
+                munmap(p, arena_sz);
+                ok.store(false);
+                return;
+            }
+            uint8_t* dst_base = (uint8_t*) p;
+            numa_arenas_[g] = dst_base;
+            for (int l = 0; l < n_layers_; ++l) {
+                const auto& fl = fmt_[(size_t) l];
+                for (int e = 0; e < n_expert_; ++e) {
+                    const int32_t slot = ram_idx_[(size_t) l * (size_t) n_expert_ + (size_t) e];
+                    if (slot < 0 || slot >= cover_) continue;
+                    const uint8_t* src = ram_[(size_t) l] + (size_t) slot * fl.bytes;
+                    uint8_t* dst = dst_base + ((size_t) l * (size_t) cover_ + (size_t) slot) * stride;
+                    std::memcpy(dst, src + (size_t) g * gate_b, gate_b);
+                    std::memcpy(dst + gate_b, src + fl.up_off + (size_t) g * gate_b, gate_b);
+                    std::memcpy(dst + 2 * gate_b, src + fl.down_off + (size_t) g * down_b, down_b);
+                }
+            }
+        });
+    }
+    for (auto& th : builders) th.join();
+    if (!ok.load()) {
+        numa_arena_bytes_ = arena_sz;
+        free_numa_shards();
+        basalt::log::warn(s_.area.c_str(), "NUMA shadow tier allocation failed; falling back to default RAM tier");
+        return;
+    }
+    numa_G_ = G;
+    numa_shard_stride_ = stride;
+    numa_arena_bytes_ = arena_sz;
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    basalt::log::info(s_.area.c_str(),
+                      "NUMA shadow tier %.1f GiB across %d nodes (%.1f GiB/node, MPOL_BIND) built in %.2f s",
+                      (double) G * (double) arena_sz / 1073741824.0, G, (double) arena_sz / 1073741824.0, sec);
+#endif
 }
 
 // Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots

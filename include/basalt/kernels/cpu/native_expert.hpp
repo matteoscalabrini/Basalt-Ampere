@@ -67,6 +67,8 @@ size_t native_act_stride();
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);
 /// h (n_ff floats) -> the down activation (h_bytes; zeros past n_ff up to n_ffk).
 void native_quant_h(const NativeFmt& f, const float* h, void* dst);
+/// Quantize `n` (multiple of 32) intermediate floats to Q8_0 blocks (34 bytes per 32 floats).
+void native_quant_q8_0_slice(const float* h, void* dst, int64_t n);
 
 /// The blob carries one FP32 {gate, up, down, 0} tail. Only NVFP4 projections use their scale.
 inline constexpr size_t kNvfp4Tail = 16;

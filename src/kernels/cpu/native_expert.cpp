@@ -373,6 +373,10 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     quantize_act(f.d_act, h, dst, f.n_ff);
 }
 
+void native_quant_q8_0_slice(const float* h, void* dst, int64_t n) {
+    quantize_act(GGML_TYPE_Q8_0, h, dst, n);
+}
+
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
