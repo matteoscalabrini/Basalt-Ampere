@@ -441,6 +441,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 sfb1[r] = __shfl_sync(0xffffffffu, sfb_raw, (2 * tig + 1) * 4);
             }
 
+#if BASALT_CUDA_CC >= 89
             auto step = [&]<int KS>() {
                 unsigned af[4][4];
 #pragma unroll
@@ -456,7 +457,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     unsigned b0, b1;
-                    if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
+                    if constexpr (W4) {
                         constexpr int kOff = (KS * kB4Block + 1) & 3;
                         const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + KS * kB4Block + 1 - kOff + 4 * tig);
                         const uint32_t x = kOff ? __funnelshift_r(w[0], w[1], 8 * kOff) : w[0];
@@ -471,7 +472,6 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                     const float fb1 = ue8m0_f((sfb1[r] >> (KS * 8)) & 0xFFu);
 #pragma unroll
                     for (int mt = 0; mt < 4; ++mt) {
-#if BASALT_CUDA_CC >= 89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         float d[4] = {};
                         if constexpr (W4) kernels::mxmma::mma_e4m3_f32(d, af[mt], b0, b1);
                         else kernels::mma_e4m3(d, af[mt], b0, b1);
@@ -479,33 +479,67 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                         acc[mt][r][1] = fmaf(d[1], fa0[mt] * fb1, acc[mt][r][1]);
                         acc[mt][r][2] = fmaf(d[2], fa1[mt] * fb0, acc[mt][r][2]);
                         acc[mt][r][3] = fmaf(d[3], fa1[mt] * fb1, acc[mt][r][3]);
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#pragma unroll
-                        for (int kh = 0; kh < 2; ++kh) {
-                            const unsigned lo = af[mt][2 * kh], hi = af[mt][2 * kh + 1];
-                            const unsigned b = kh ? b1 : b0;
-                            const unsigned a16[4] = {kernels::e4m3x2_bf16x2(lo), kernels::e4m3x2_bf16x2(hi),
-                                                     kernels::e4m3x2_bf16x2(lo >> 16),
-                                                     kernels::e4m3x2_bf16x2(hi >> 16)};
-                            const float zero[4] = {}, d0 = fa0[mt] * fb0, d1 = fa0[mt] * fb1;
-                            const float d2 = fa1[mt] * fb0, d3 = fa1[mt] * fb1;
-                            float d[4];
-                            kernels::mxmma::mma_bf16_k16(d, a16, kernels::e4m3x2_bf16x2(b),
-                                                         kernels::e4m3x2_bf16x2(b >> 16), zero);
-                            acc[mt][r][0] = fmaf(d[0], d0, acc[mt][r][0]);
-                            acc[mt][r][1] = fmaf(d[1], d1, acc[mt][r][1]);
-                            acc[mt][r][2] = fmaf(d[2], d2, acc[mt][r][2]);
-                            acc[mt][r][3] = fmaf(d[3], d3, acc[mt][r][3]);
-                        }
-#endif
                     }
                 }
             };
 #endif
+#endif
+#if BASALT_CUDA_CC >= 89
             step.template operator()<0>();
             step.template operator()<1>();
             step.template operator()<2>();
             step.template operator()<3>();
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+            for (int ks = 0; ks < 4; ++ks) {
+                const int sh = ks * 8;
+                unsigned b16[4][4];
+                float fb0[4], fb1[4];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    unsigned b0, b1;
+                    if constexpr (W4) {
+                        const int off = (ks * kB4Block + 1) & 3;
+                        const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + ks * kB4Block + 1 - off + 4 * tig);
+                        const uint32_t x = off ? __funnelshift_r(w[0], w[1], 8 * off) : w[0];
+                        b0 = e2m1_e4m3x4(x & 0x0F0F0F0Fu);
+                        b1 = e2m1_e4m3x4((x >> 4) & 0x0F0F0F0Fu);
+                    } else {
+                        const uint8_t* q = bp[r] + ks * 32;
+                        b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
+                        b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
+                    }
+                    b16[r][0] = kernels::mxmma::e4m3x2_half2(b0);
+                    b16[r][1] = kernels::mxmma::e4m3x2_half2(b0 >> 16);
+                    b16[r][2] = kernels::mxmma::e4m3x2_half2(b1);
+                    b16[r][3] = kernels::mxmma::e4m3x2_half2(b1 >> 16);
+                    fb0[r] = ue8m0_f((sfb0[r] >> sh) & 0xFFu);
+                    fb1[r] = ue8m0_f((sfb1[r] >> sh) & 0xFFu);
+                }
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    unsigned araw[4];
+                    ldsm4(araw[0], araw[1], araw[2], araw[3],
+                          smem_addr(as + swa(warp_m * 64 + mt * 16 + a_row, ks * 32 + a_col)));
+                    const unsigned a16_0[4] = {kernels::mxmma::e4m3x2_half2(araw[0]), kernels::mxmma::e4m3x2_half2(araw[1]),
+                                               kernels::mxmma::e4m3x2_half2(araw[0] >> 16), kernels::mxmma::e4m3x2_half2(araw[1] >> 16)};
+                    const unsigned a16_1[4] = {kernels::mxmma::e4m3x2_half2(araw[2]), kernels::mxmma::e4m3x2_half2(araw[3]),
+                                               kernels::mxmma::e4m3x2_half2(araw[2] >> 16), kernels::mxmma::e4m3x2_half2(araw[3] >> 16)};
+                    const float fa0 = ue8m0_f((sfa_lo[mt] >> sh) & 0xFFu);
+                    const float fa1 = ue8m0_f((sfa_hi[mt] >> sh) & 0xFFu);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        float d[4] = {};
+                        kernels::mxmma::mma_f16_k16(d, a16_0, b16[r][0], b16[r][1], d);
+                        kernels::mxmma::mma_f16_k16(d, a16_1, b16[r][2], b16[r][3], d);
+                        acc[mt][r][0] = fmaf(d[0], fa0 * fb0[r], acc[mt][r][0]);
+                        acc[mt][r][1] = fmaf(d[1], fa0 * fb1[r], acc[mt][r][1]);
+                        acc[mt][r][2] = fmaf(d[2], fa1 * fb0[r], acc[mt][r][2]);
+                        acc[mt][r][3] = fmaf(d[3], fa1 * fb1[r], acc[mt][r][3]);
+                    }
+                }
+            }
+#endif
         }
         __syncthreads();
     }

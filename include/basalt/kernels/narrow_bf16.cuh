@@ -39,16 +39,13 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
 __device__ __forceinline__ unsigned e4m3_to_bf16_sw(unsigned c) {
     const unsigned s = (c & 0x80u) << 8;
     const unsigned a = c & 0x7fu;
-    if (a == 0u) return s;
-    if (a == 0x7fu) return s | 0x7fc0u;
-    const unsigned e = a >> 3;
-    const unsigned m = a & 7u;
-    if (e == 0u) {
-        const unsigned p = 31u - __clz(m);
-        const unsigned nm = (m << (3u - p)) & 7u;
-        return s | ((118u + p) << 7) | (nm << 4);
-    }
-    return s | ((e + 120u) << 7) | (m << 4);
+    const unsigned norm = (a << 4) + 0x3c00u;
+    const unsigned sub_hi = __byte_perm(0x3b3b3b00u, 0x3c3c3c3cu, a);
+    const unsigned sub_lo = __byte_perm(0xc0800000u, 0x60402000u, a);
+    const unsigned sub = (sub_hi << 8) | sub_lo;
+    unsigned body = (a < 8u) ? sub : norm;
+    body = (a == 0x7fu) ? 0x7fc0u : body;
+    return s | body;
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
