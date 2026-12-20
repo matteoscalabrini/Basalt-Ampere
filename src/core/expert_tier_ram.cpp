@@ -220,6 +220,7 @@ void ExpertTier::free_numa_shards() {
     }
 #endif
     numa_G_ = 0;
+    numa_slots_ = 0;
     numa_shard_stride_ = 0;
     numa_arena_bytes_ = 0;
 }
@@ -248,7 +249,8 @@ void ExpertTier::build_numa_shards() {
     const size_t down_b = g_d * f0.d_row;
     const size_t raw_shard = 2 * gate_b + down_b;
     const size_t stride = (raw_shard + 63u) & ~size_t(63u);
-    const size_t total_slots = (size_t) n_layers_ * (size_t) cover_;
+    const int slots = cover_ + 1;
+    const size_t total_slots = (size_t) n_layers_ * (size_t) slots;
     const size_t raw_arena = total_slots * stride;
     const size_t arena_sz = (raw_arena + (2ull << 20) - 1) & ~((size_t)(2ull << 20) - 1);
 
@@ -281,9 +283,9 @@ void ExpertTier::build_numa_shards() {
                 const auto& fl = fmt_[(size_t) l];
                 for (int e = 0; e < n_expert_; ++e) {
                     const int32_t slot = ram_idx_[(size_t) l * (size_t) n_expert_ + (size_t) e];
-                    if (slot < 0 || slot >= cover_) continue;
+                    if (slot < 0 || slot >= slots) continue;
                     const uint8_t* src = ram_[(size_t) l] + (size_t) slot * fl.bytes;
-                    uint8_t* dst = dst_base + ((size_t) l * (size_t) cover_ + (size_t) slot) * stride;
+                    uint8_t* dst = dst_base + ((size_t) l * (size_t) slots + (size_t) slot) * stride;
                     std::memcpy(dst, src + (size_t) g * gate_b, gate_b);
                     std::memcpy(dst + gate_b, src + fl.up_off + (size_t) g * gate_b, gate_b);
                     std::memcpy(dst + 2 * gate_b, src + fl.down_off + (size_t) g * down_b, down_b);
@@ -299,12 +301,34 @@ void ExpertTier::build_numa_shards() {
         return;
     }
     numa_G_ = G;
+    numa_slots_ = slots;
     numa_shard_stride_ = stride;
     numa_arena_bytes_ = arena_sz;
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     basalt::log::info(s_.area.c_str(),
                       "NUMA shadow tier %.1f GiB across %d nodes (%.1f GiB/node, MPOL_BIND) built in %.2f s",
                       (double) G * (double) arena_sz / 1073741824.0, G, (double) arena_sz / 1073741824.0, sec);
+#endif
+}
+
+void ExpertTier::update_numa_slot(int layer, int32_t slot) {
+#if defined(__linux__)
+    if (numa_G_ <= 0 || layer < 0 || layer >= n_layers_ || slot < 0 || slot >= numa_slots_) return;
+    const auto& fl = fmt_[(size_t) layer];
+    const size_t g_ff = (size_t) fl.n_ff / (size_t) numa_G_;
+    const size_t g_d = (size_t) fl.n_embd / (size_t) numa_G_;
+    const size_t gate_b = g_ff * fl.gu_row;
+    const size_t down_b = g_d * fl.d_row;
+    const uint8_t* src = ram_[(size_t) layer] + (size_t) slot * fl.bytes;
+    const size_t off = ((size_t) layer * (size_t) numa_slots_ + (size_t) slot) * numa_shard_stride_;
+    for (int g = 0; g < numa_G_; ++g) {
+        uint8_t* dst = numa_arenas_[g] + off;
+        std::memcpy(dst, src + (size_t) g * gate_b, gate_b);
+        std::memcpy(dst + gate_b, src + fl.up_off + (size_t) g * gate_b, gate_b);
+        std::memcpy(dst + 2 * gate_b, src + fl.down_off + (size_t) g * down_b, down_b);
+    }
+#else
+    (void) layer; (void) slot;
 #endif
 }
 
