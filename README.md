@@ -24,11 +24,16 @@ This fork of [AndreasFdev/Basalt-Ampere](https://github.com/AndreasFdev/Basalt-A
 3. **Opt-in NUMA row-sharded MXFP4 CPU tier + decode bus mode (`src/kernels/cpu/pool.cpp`, `src/core/expert_tier_*.cpp`):**
    - **`BASALT_NUMA_SHARD=1`**: pins CPU pool workers 1:1 to physical cores per Linux NUMA node (up to 8 nodes, e.g. dual EPYC NPS4), builds an unpinned `MPOL_BIND` row-sharded MXFP4 CPU shadow copy at load (keeping the CUDA-pinned RAM tier contiguous for PCIe DMA), supports both **SwiGLU** (DeepSeek) and **gateless ReLU²** (Mistral 5 Flash) experts plus in-flight parallel dirty-slot sync across all workers (**bit-exact `0` diffs vs `mode_ = 8`**, jumping single-miss CPU throughput from `44.5 GB/s -> 193-229 GB/s` and local DRAM from `13.8% -> 88.3%`).
    - **`BASALT_BUS_MODE=cpu_only`** (or `no_floor`): bypasses synchronous PCIe `fetch_rows()` stalls during decode when a multi-socket NUMA CPU computes RAM misses faster (`0.10-0.18 ms/layer`) than PCIe transfer (`0.78-1.56 ms`), while keeping asynchronous GPU LRU promotions and prefill DMA active.
-4. **Mistral 5 Flash 422B (`PR #3503`) + `sm_86` `cp.async` `gdp_scan_prompt` + 5-GPU peer RAM prefill offload (`src/models/mistral5/`):**
+4. **Mistral 5 Flash 422B (`PR #3503`) + `sm_86` `cp.async` `gdp_scan_prompt` + `sm_86` SDSA kernels + 5-GPU peer RAM prefill offload (`src/models/mistral5/`):**
    - Ports upstream PR `#3503` (Mistral 5 Flash 422B checkpoint converter, `92x512` profile, MTP draft vocab, `peer_layers` isolation for main-resident MTP).
    - Ports `gdp_scan_prompt` to `sm_80..89` via a 4-stage `cp.async.ca.shared.global` ring + `gdp_gram` (**1.98x** faster DeltaProduct prompt scan, `7.5e-9` parity).
-   - Adds double-buffered sliced streaming fallback for 24 GiB cards (avoiding 11.2 GiB 2-layer staging OOM -> 16-tok decode fallback), plus **multi-GPU peer RAM prefill offload**: probes each peer GPU's H2D PCIe bandwidth at startup (`x16` vs `x8`), partitions every layer's RAM experts across non-resident peer GPUs via per-peer async ring buffers (`3x8` experts/peer), and keeps GPU 0 dense-only — lifting Mistral 5 Flash prefill **7.18x** (`193.9 -> 1,393.2 pp/s`).
-5. **Ubuntu 22.04 (`binutils 2.38`) build compatibility (`CMakeLists.txt`, `src/kernels/cpu/nvfp4_avx2_vnni.cpp`):**
+   - Optimizes `sm_86` SDSA attention & sparse indexer (`sdsa_attend.cuh`, `sdsa.cu`): replaces scalar FP8->FP16->FP32->BF16 widening with branchless `e4m3x2_bf16x2` and pre-widens key tiles once into shared memory for canonical `ldmatrix.x2` + `mma_f16_k16` (`STACK:0 LOCAL:0`, `max_abs = 2.06e-7` vs fp64), lifting 64k prefill by **+9.7%** (`1,254 -> 1,375 pp/s`).
+   - Adds double-buffered sliced streaming fallback for 24 GiB cards (avoiding 11.2 GiB 2-layer staging OOM -> 16-tok decode fallback), plus **multi-GPU peer RAM prefill offload**: probes each peer GPU's H2D PCIe bandwidth at startup (`x16` vs `x8`), partitions every layer's RAM experts across non-resident peer GPUs via per-peer async ring buffers (`3x8` experts/peer), and keeps GPU 0 dense-only — lifting Mistral 5 Flash prefill **7.31x** (`193.9 -> 1,417.9 pp/s`).
+5. **DeepSeek-V4.1-Flash `sm_80+` 2-part FP32-exact FP16 Tensor-Core sparse indexer (`src/models/deepseek41/kernels/attn_index*.{cu,cuh}`):**
+   - Replaces scalar FMA FP16 sparse indexer scoring on `sm_80+` with a 2-part scaled FP16 Tensor-Core kernel (`q_hi = fp16(q)`, `q_lo = fp16((q - q_hi) * 2048)` on `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`, 2-stage `cp.async.cg`, `ldmatrix.x2`, `STACK:0 LOCAL:0`) for both decode (`indexer_rank`) and prefill (`indexer_select_batch`, including compact Level-2), achieving **`rms_rel = 2.75e-7`** vs FP64 with **`0`** mismatched top-k IDs and cutting 131k-context attention bloat by **4.8x** (`+1,142 ms -> +237 ms` per 8k chunk).
+6. **DeepSeek-V4.1-Flash 5-GPU multi-peer prefill fanout + shared activation broadcast + fused host reduction (`include/basalt/{core/expert_tier,prefill/peer_share}.hpp`, `src/{core/expert_tier,prefill/peer_share}.cpp`, `src/models/deepseek41/prefill_ffn*`):**
+   - Extends DeepSeek prompt FFN from single-peer offload to all available peer GPUs simultaneously using an `x16`/`x8`-aware min-max makespan planner over active RAM experts, interleaves each owner peer's RAM experts with its zero-copy resident homes, broadcasts `q8_1` activations + router weights once (`1x` quantize + `1x` D2H shared across all peers), fuses all peer partial `[T, n_embd]` reductions on a 16-thread host pool (`1x` H2D return to GPU 0), and caches the pinned portable host pool across prompts — cutting 8k-chunk FFN time by **1.84x** (`2,526 ms -> 1,371 ms`) and lifting end-to-end DeepSeek prefill to **`2,377 pp/s`** at 166k (`2,814 pp/s` peak 8k chunk).
+7. **Ubuntu 22.04 (`binutils 2.38`) build compatibility (`CMakeLists.txt`, `src/kernels/cpu/nvfp4_avx2_vnni.cpp`):**
    - Guards `-mavxvnniint8` (`vpdpbssd`) so source builds succeed cleanly on Ubuntu 22.04 with GCC 13 + CUDA 13.
 
 ### Build & Run Example (RTX 3090 `sm_86` + Multi-Socket NUMA)
@@ -50,11 +55,11 @@ BASALT_NUMA_SHARD=1 BASALT_BUS_MODE=cpu_only numactl --interleave=all ./bin/basa
 
 **Measured on 5x RTX 3090 (`400W` GPU 0 / `350W` peers, 1 main + 4 peer) + 2x EPYC 7532 NPS4 (1 TiB DDR4):**
 - **DeepSeek-V4.1-Flash-1214 (`1M`, `--kv fp16`, `--spec 6 --draft-experts 64`):**
-  - Warm 5-workload mixed decode: **`71.8 tok/s`** (`dl 2.67`); coding/config **`79–131 tok/s`**; concurrent `bs=2` **`73.0 tok/s`**
-  - Prefill (`8k` / `16k` / `64k` / `261k` needles, all PASS): **`1,154` / `1,544` / `1,693` / `1,476 pp tok/s`**
+  - Warm 5-workload mixed decode: **`71.8 tok/s`** (`dl 2.67`); coding/config **`79–131 tok/s`** (`98–101 tok/s` warm coding, **`81.5 tok/s`** at 166k depth); concurrent `bs=2` **`73.0 tok/s`**
+  - Prefill (`1k` / `8k` / `16k` / `64k` / `166k` needles, all PASS): **`457` / `1,519` / `1,968` / `2,293` / `2,377 pp tok/s`** (peak 8k chunk **`2,814 pp/s`**, 131k chunk **`2,554 pp/s`**, `+65%` at 131k)
 - **Mistral-5-Flash-422B (`131k`, FP8 KV, `--spec 4`, `--vision dynamic`):**
-  - Prefill (`8k` / `16k` / `64k` needles, all PASS): **`1,364` / `1,393` / `1,254 pp tok/s`** (peak chunk `1,437 pp/s`, **7.18x** over baseline)
-  - Warm 5-workload mixed decode: **`42.0 tok/s`** (`dl 1.71`, `81–93%` VRAM hit rate); coding/config **`41–65 tok/s`**
+  - Prefill (`8k` / `16k` / `64k` needles, all PASS): **`1,370` / `1,418` / `1,375 pp tok/s`** (peak chunk `1,493 pp/s`, **7.31x** over baseline, `+9.7%` at 64k)
+  - Warm mixed decode: **`42.0 tok/s`** (`49.0 tok/s` warm coding, **`43.0–49.2 tok/s`** at 64k depth)
 
 ---
 
