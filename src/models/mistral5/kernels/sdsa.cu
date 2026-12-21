@@ -164,7 +164,7 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z),
                    "h"(z));
 }
-#else
+#elif 0
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     bk::mxmma::mma_e4m3_f32(c, a, b0, b1);
@@ -173,7 +173,12 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
 #endif
 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------
+#if BASALT_CUDA_CC < 100
+constexpr int kScoreKeys = 64, kScoreWarps = 8;
+constexpr int kScoreF16Ld = kIdxDim + 8;  // 136 halves = 272 B (bank-conflict-free for ldmatrix.x2)
+#else
 constexpr int kScoreKeys = 128, kScoreWarps = 8;
+#endif
 constexpr int kScoreLd = kIdxDim + 16;
 
 // A tile's keys are read as 4-byte words (a key's codes, then its scale). Every word of a tile is loaded into registers
@@ -195,6 +200,7 @@ __device__ __forceinline__ void key_tile_load(uint32_t (&kw)[kKeyTileLoads<kKeys
     }
 }
 
+#if BASALT_CUDA_CC >= 100
 template <int kKeys, int kThreads>
 __device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[kKeyTileLoads<kKeys, kThreads>],
                                                uint8_t (*sb)[kScoreLd], float* sks) {
@@ -207,6 +213,27 @@ __device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[kKeyTileLoad
         }
     }
 }
+#endif
+
+#if BASALT_CUDA_CC < 100
+template <int kKeys, int kThreads>
+__device__ __forceinline__ void key_tile_store_f16(const uint32_t (&kw)[kKeyTileLoads<kKeys, kThreads>],
+                                                   __half (*sb)[kScoreF16Ld], float* sks) {
+#pragma unroll
+    for (int it = 0; it < kKeyTileLoads<kKeys, kThreads>; ++it) {
+        const int i = threadIdx.x + it * kThreads, kk = i / kKeyWords, c = i % kKeyWords;
+        if (i < kKeys * kKeyWords) {
+            if (c < kIdxDim / 4) {
+                const uint32_t w = kw[it];
+                *reinterpret_cast<uint2*>(&sb[kk][4 * c]) =
+                    make_uint2(bk::mxmma::e4m3x2_half2(w), bk::mxmma::e4m3x2_half2(w >> 16));
+            } else {
+                sks[kk] = __uint_as_float(kw[it]);
+            }
+        }
+    }
+}
+#endif
 
 template <int kIdxHeads>
 __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float* __restrict__ qw,
@@ -226,7 +253,11 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
         s_n = n;
     }
     __shared__ __align__(16) uint8_t sa[kScoreRows * kIdxHeads][kScoreLd];
+#if BASALT_CUDA_CC < 100
+    __shared__ __align__(16) __half sb_f16[kScoreKeys][kScoreF16Ld];
+#else
     __shared__ __align__(16) uint8_t sb[kScoreKeys][kScoreLd];
+#endif
     __shared__ float sks[kScoreKeys];
     __syncthreads();
     if (key0 >= s_n) return;
@@ -242,10 +273,36 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
         }
         *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
     }
+#if BASALT_CUDA_CC < 100
+    key_tile_store_f16<kScoreKeys, kScoreWarps * 32>(kw, sb_f16, sks);
+#else
     key_tile_store<kScoreKeys, kScoreWarps * 32>(kw, sb, sks);
+#endif
     __syncthreads();
     const int g = lane >> 2, t = lane & 3;
     float acc[kScoreKeys / 8][4] = {};
+#if BASALT_CUDA_CC < 100
+#pragma unroll
+    for (int ks = 0; ks < kIdxDim / 16; ++ks) {
+        const int col0 = ks * 16 + 2 * t;
+        const int col1 = ks * 16 + 8 + 2 * t;
+        const uint32_t ha[4] = {
+            bk::mxmma::e4m3x2_half2(*reinterpret_cast<const uint16_t*>(&sa[warp * 16 + g][col0])),
+            bk::mxmma::e4m3x2_half2(*reinterpret_cast<const uint16_t*>(&sa[warp * 16 + g + 8][col0])),
+            bk::mxmma::e4m3x2_half2(*reinterpret_cast<const uint16_t*>(&sa[warp * 16 + g][col1])),
+            bk::mxmma::e4m3x2_half2(*reinterpret_cast<const uint16_t*>(&sa[warp * 16 + g + 8][col1])),
+        };
+        const int b_col = ks * 16 + ((lane >> 3) & 1) * 8;
+#pragma unroll
+        for (int j = 0; j < kScoreKeys / 8; ++j) {
+            uint32_t b0, b1;
+            ldsm_x2(b0, b1, &sb_f16[j * 8 + (lane & 7)][b_col]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            bk::mxmma::mma_f16_k16(acc[j], ha, b0, b1, acc[j]);
+#endif
+        }
+    }
+#else
 #pragma unroll
     for (int ks = 0; ks < kIdxDim / 32; ++ks) {
         uint32_t a[4];
@@ -260,6 +317,7 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
             mma_e4m3(acc[j], a, b0, b1);
         }
     }
+#endif
     const int h = kIdxHeads == 4 ? (g & 3) : g;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -312,7 +370,11 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
         s_n = n;
     }
     __shared__ __align__(16) uint8_t sa[kDecScoreRows * kIdxHeads][kScoreLd];
+#if BASALT_CUDA_CC < 100
+    __shared__ __align__(16) __half sb_f16[kDecScoreKeys][kScoreF16Ld];
+#else
     __shared__ __align__(16) uint8_t sb[kDecScoreKeys][kScoreLd];
+#endif
     __shared__ float sks[kDecScoreKeys];
     __syncthreads();
     if (key0 >= s_n) return;
@@ -328,11 +390,37 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
         }
         *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
     }
+#if BASALT_CUDA_CC < 100
+    key_tile_store_f16<kDecScoreKeys, kDecScoreWarps * 32>(kw, sb_f16, sks);
+#else
     key_tile_store<kDecScoreKeys, kDecScoreWarps * 32>(kw, sb, sks);
+#endif
     __syncthreads();
     const int g = lane >> 2, t = lane & 3;
     const int wbase = warp * kDecWarpKeys;
     float acc[kDecWarpKeys / 8][4] = {};
+#if BASALT_CUDA_CC < 100
+#pragma unroll
+    for (int ks = 0; ks < kIdxDim / 16; ++ks) {
+        const int col0 = ks * 16 + 2 * t;
+        const int col1 = ks * 16 + 8 + 2 * t;
+        const uint32_t ha[4] = {
+            bk::mxmma::e4m3x2_half2(*reinterpret_cast<const uint16_t*>(&sa[g][col0])),
+            bk::mxmma::e4m3x2_half2(*reinterpret_cast<const uint16_t*>(&sa[g + 8][col0])),
+            bk::mxmma::e4m3x2_half2(*reinterpret_cast<const uint16_t*>(&sa[g][col1])),
+            bk::mxmma::e4m3x2_half2(*reinterpret_cast<const uint16_t*>(&sa[g + 8][col1])),
+        };
+        const int b_col = ks * 16 + ((lane >> 3) & 1) * 8;
+#pragma unroll
+        for (int j = 0; j < kDecWarpKeys / 8; ++j) {
+            uint32_t b0, b1;
+            ldsm_x2(b0, b1, &sb_f16[wbase + j * 8 + (lane & 7)][b_col]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            bk::mxmma::mma_f16_k16(acc[j], ha, b0, b1, acc[j]);
+#endif
+        }
+    }
+#else
 #pragma unroll
     for (int ks = 0; ks < kIdxDim / 32; ++ks) {
         uint32_t a[4];
@@ -347,6 +435,7 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
             mma_e4m3(acc[j], a, b0, b1);
         }
     }
+#endif
     const int h = kIdxHeads == 4 ? (g & 3) : g;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {

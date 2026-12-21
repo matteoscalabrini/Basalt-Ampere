@@ -2,6 +2,7 @@
 // prompt) and parallel (head, row) merge stage (fp32 and bit-exact fused Q8_1) for Mistral 5 sparse MQA.
 #pragma once
 
+#include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "kernels/cuda/fp4_cvt.cuh"
@@ -49,11 +50,8 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
 }
 
 __device__ __forceinline__ uint2 e4m3x4_to_bf16x4(uint32_t c4) {
-    uint32_t h0, h1;
-    ::basalt::kernels::e4m3x4_f16x2(c4, h0, h1);
-    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-    return make_uint2(pack_bf16(f0.x, f0.y), pack_bf16(f1.x, f1.y));
+    return make_uint2(::basalt::kernels::e4m3x2_bf16x2(c4 & 0xFFFFu),
+                      ::basalt::kernels::e4m3x2_bf16x2(c4 >> 16));
 }
 
 __device__ __forceinline__ uint2 int8x4_to_bf16x4(uint32_t c4) {
