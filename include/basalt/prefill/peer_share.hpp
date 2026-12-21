@@ -96,7 +96,15 @@ public:
         const float* w_main = nullptr;            ///< main card: routing weights indexed by Expert::pair
         int64_t w_count = 0;                      ///< floats in w_main (<= Dims::max_rows)
         float* acc_dst = nullptr;                 ///< main card: [n_tokens, n_embd] reduced sum destination
+        float* host_acc_dst = nullptr;            ///< optional pinned host [n_tokens, n_embd] D2H destination (skips main copy_from_mapped)
         bool active = false;                      ///< out: true when this run uses peer-side reduction
+    };
+    /// Optional caller-owned pre-quantized activations and routing weights in pinned host memory, broadcast once from
+    /// the main card and read in parallel by multiple PeerShare cards without redundant per-peer quantize/D2H.
+    struct SharedAct {
+        const void* hxq = nullptr;                ///< pinned host q8_1 activations [n_tokens, n_embd]
+        const float* hw = nullptr;                ///< pinned host routing weights [w_count] (required when Reduce activates)
+        void* ready_ev = nullptr;                 ///< main-card cudaEvent_t recorded once hxq (and hw) D2H completes
     };
     /// Whether the second card currently has free headroom for a temporary [n_tokens, n_embd] FP32 reduction buffer.
     bool can_reduce(int n_tokens) const;
@@ -112,10 +120,15 @@ public:
     /// experts' rows, in order, land in the consecutive rows of `dst` (main card, n_embd floats a row), or in
     /// `reduce->acc_dst` when peer reduction activates. False only on a bad argument.
     bool run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst, void* main_stream,
-             std::string& err, Reduce* reduce = nullptr, void* input_ready_event = nullptr);
+             std::string& err, Reduce* reduce = nullptr, void* input_ready_event = nullptr,
+             const SharedAct* shared_act = nullptr);
     /// `stream` (main card) waits for the rows of the last `run`. The host waits only until the second card's calls are
     /// issued (a thread of its own issues them). False when one of them failed.
     bool join(void* stream, std::string& err);
+    /// Waits on the host for the last `run`'s direct `Reduce::host_acc_dst` D2H transfer to land in pinned host memory.
+    bool join_host_reduce(std::string& err);
+    /// Peer-side cudaEvent_t recorded right after this share finishes reading activations/weights from host memory.
+    void* input_done_event() const;
 
 private:
     struct Impl;

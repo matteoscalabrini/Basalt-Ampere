@@ -33,9 +33,20 @@ struct ExpertTails {
 void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream,
                           const ExpertTails* tails = nullptr);
 
+/// Up to 8 pre-reduced [n_tokens, n_embd] peer accumulator buffers summed into out[t][i] alongside `rows`.
+struct PeerAccs {
+    static constexpr int kMax = 8;
+    const float* ptr[kMax] = {};
+    int n = 0;
+};
+
 /// out[t][i] = (extra ? extra[t][i] : 0) + sum_{k: map[t][k] >= 0} w[t][k] * rows[map[t][k]][i], summed in k order.
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* extra = nullptr);
+
+/// Multi-peer overload: sums all `extras.ptr[0..extras.n-1]` plus `rows` in one kernel launch.
+void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
+                         void* stream, const PeerAccs& extras);
 
 /// dst[r][c] = fp16(x[tok[r]][c]) for r < rows, c < n (row-major FP16 bits for STQ/EXL3 prefill GEMM).
 void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
