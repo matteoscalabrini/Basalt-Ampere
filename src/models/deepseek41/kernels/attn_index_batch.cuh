@@ -260,6 +260,55 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
 }
 #endif  // BASALT_CUDA_CC >= 100
 
+#if BASALT_CUDA_CC >= 80
+template <typename Kernel>
+void prefer_max_shared(Kernel k) {
+    static std::atomic<uint64_t> done{0};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64) {
+        const uint64_t bit = 1ull << dev;
+        if (!(done.load(std::memory_order_acquire) & bit)) {
+            cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            done.fetch_or(bit, std::memory_order_release);
+        }
+    }
+}
+
+template <int kTok>
+void launch_idx_score_fp16_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos,
+                              int n_tokens, const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
+    constexpr size_t kSmem = fp16_tc_smem_bytes<kTok>();
+    static_assert(kSmem <= 49152, "FP16 TC indexer smem fits in default 48 KB dynamic shared memory");
+    prefer_max_shared(idx_score_fp16_tc_kernel<kTok>);
+    idx_score_fp16_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+}
+
+void launch_idx_score_fp16_l2_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos,
+                                 const uint8_t* ik, int n_comp, int ratio, int block_size, const int32_t* cand_ids,
+                                 const int32_t* cand_n, float w_scale, float* scores) {
+    static_assert(kFp16L2Smem <= 49152, "FP16 L2 TC indexer smem fits in default 48 KB dynamic shared memory");
+    prefer_max_shared(idx_score_fp16_l2_tc_kernel);
+    idx_score_fp16_l2_tc_kernel<<<g, kL2Threads, kFp16L2Smem, s>>>(
+        iq, iw, pos, ik, n_comp, ratio, block_size, cand_ids, cand_n, w_scale, scores);
+}
+
+void run_level2_fp16_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
+                        float w_scale, float* scores, cudaStream_t s) {
+    const int max_cand = std::min(a.n_comp, std::min(a.cand_blocks, kMaxCandBlocks) * a.block_size);
+    const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
+    const int target = std::max(kL2Blocks, (4 * device_sms()) / n_tokens);
+    const dim3 g(std::max(1, std::min(n_tiles, target)), n_tokens);
+    launch_idx_score_fp16_l2_tc(g, s, iq, iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n,
+                                w_scale, scores);
+    check_launch("idx_score_fp16_l2_tc");
+    topk_l2_kernel<<<n_tokens, kTopkThreads, 0, s>>>(
+        scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n);
+    check_launch("idx_topk_l2");
+}
+#endif  // BASALT_CUDA_CC >= 80
+
+
 
 }  // namespace
 }  // namespace basalt::models::deepseek41

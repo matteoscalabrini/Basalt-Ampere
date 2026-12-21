@@ -260,6 +260,12 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     idx_rope_round_kernel<<<dim3(n_tokens, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, a.format == CacheFormat::Fp8);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
+#if BASALT_CUDA_CC >= 80
+    if (a.format == CacheFormat::Fp16 && a.mode == IndexMode::Level2) {
+        run_level2_fp16_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
+        return;
+    }
+#endif
 #if BASALT_CUDA_CC >= 100
     if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
@@ -281,6 +287,24 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
         } else {
             const dim3 g(std::max(1, std::min(n_tiles, 2 * sms)), 1);
             launch_idx_score_tc<8>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        }
+    } else
+#endif
+#if BASALT_CUDA_CC >= 80
+    if (a.format == CacheFormat::Fp16) {
+        const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
+        const int sms = device_sms();
+        if (n_tokens == 1) {
+            const dim3 g(std::max(1, std::min(n_tiles, 4 * sms)), 1);
+            launch_idx_score_fp16_l2_tc(g, s, w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
+                                        nullptr, nullptr, w_scale, w.scores);
+        } else if (n_tokens == 2) {
+            const dim3 g(std::max(1, std::min(n_tiles, 4 * sms)), 1);
+            launch_idx_score_fp16_tc<2>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        } else {
+            const int gy = (n_tokens + 3) / 4;
+            const dim3 g(std::max(1, std::min(n_tiles, (2 * sms + gy - 1) / gy)), gy);
+            launch_idx_score_fp16_tc<4>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
         }
     } else
 #endif
@@ -380,6 +404,12 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     gemm_bf16(a.w_proj, x, n_tokens, a.n_embd, kIdxHeads, w.iw, stream);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
+#if BASALT_CUDA_CC >= 80
+    if (a.format == CacheFormat::Fp16 && a.mode == IndexMode::Level2) {
+        run_level2_fp16_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
+        return;
+    }
+#endif
 #if BASALT_CUDA_CC >= 100
     if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
@@ -394,6 +424,14 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
         const int gy = (n_tokens + kTcTok - 1) / kTcTok;
         const int gx = std::max(1, std::min(n_tiles, gy == 1 ? 2 * device_sms() : kTcScoreBlocks));
         launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+    } else
+#endif
+#if BASALT_CUDA_CC >= 80
+    if (a.format == CacheFormat::Fp16) {
+        const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
+        const int gy = (n_tokens + 3) / 4;
+        const int gx = std::max(1, std::min(n_tiles, gy == 1 ? 4 * device_sms() : kTcScoreBlocks));
+        launch_idx_score_fp16_tc<4>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
     } else
 #endif
     {
