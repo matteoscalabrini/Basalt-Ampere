@@ -162,7 +162,7 @@ __global__ void __launch_bounds__(32) sort_scatter_kernel(const int32_t* __restr
             const int at = next[e] + rank;
             tok[at] = i / k;
             dst[at] = i;
-            exp[at] = e;
+            if (exp) exp[at] = e;
         }
         __syncwarp();
         if (e >= 0 && rank == 0) next[e] += __popc(same);

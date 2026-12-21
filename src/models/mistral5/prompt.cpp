@@ -184,6 +184,7 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     uint64_t sum = 0;
     work_layout(w, g, rows, context, nullptr, &sum);
     sum += mx::act_bytes(R, wide);
+    // Keep placement stable by budgeting the optional expert IDs even when the prompt omits them.
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
@@ -209,7 +210,7 @@ cudaError_t PromptPath::alloc_all() {
     blk1_ = (int32_t*) a(8);
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
+    eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
@@ -340,7 +341,6 @@ bool PromptPath::open_peer_ram_pf(int rows, int min_ring, std::vector<const void
         pf.eb.bounds = (int32_t*) a((size_t) (NE + 1) * 4);
         pf.eb.tok = (int32_t*) a((size_t) P * 4);
         pf.eb.dst = (int32_t*) a((size_t) P * 4);
-        pf.eb.exp = (int32_t*) a((size_t) P * 4);
         pf.eb.blk = (int32_t*) a((size_t) (NE + 1) * 4);
         pf.eb.xq_h = a(mx::act_bytes(P, g.n_ff_exp));
         pf.up_ptrs = (const void**) a((size_t) NL * NE * sizeof(void*));
@@ -512,7 +512,6 @@ bool PromptPath::open_peer_pf(int rows, const std::vector<const void*>& peer_up,
         pf.eb.bounds = (int32_t*) a((size_t) (NE + 1) * 4);
         pf.eb.tok = (int32_t*) a((size_t) P * 4);
         pf.eb.dst = (int32_t*) a((size_t) P * 4);
-        pf.eb.exp = (int32_t*) a((size_t) P * 4);
         pf.eb.blk = (int32_t*) a((size_t) (NE + 1) * 4);
         pf.eb.xq_h = a(mx::act_bytes(P, g.n_ff_exp));
         pf.up_ptrs = (const void**) a((size_t) NL * NE * sizeof(void*));
@@ -1117,7 +1116,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
-    bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
+    bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
     mx::plan_blocks(b.bounds, NE, b.blk, st);
     mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
     up.blobs = up_blobs;
@@ -1207,7 +1206,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
             } else {
                 const auto* up_base = reinterpret_cast<const unsigned long long*>(pf.up_ptrs + (size_t) l * NE);
                 const auto* dn_base = reinterpret_cast<const unsigned long long*>(pf.dn_ptrs + (size_t) l * NE);
-                bk::moe_sort(pf.ids, rows, g.n_used, NE, pf.eb.sort_scr, pf.eb.bounds, pf.eb.tok, pf.eb.dst, pf.eb.exp, pf.st);
+                bk::moe_sort(pf.ids, rows, g.n_used, NE, pf.eb.sort_scr, pf.eb.bounds, pf.eb.tok, pf.eb.dst, nullptr, pf.st);
                 const int total_sl = (int) pf.slices.size();
                 for (int gi = gi0; gi < gi1; ++gi) {
                     const PeerSlice& ps = pf.slices[(size_t) gi];
@@ -1287,7 +1286,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         const int total = (int) slice_ram_.size();
         const auto* up_base = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
         const auto* dn_base = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE);
-        bk::moe_sort(main_ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, eb_.exp, st);
+        bk::moe_sort(main_ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
         for (int s = 0; s < ns; ++s) {
             const int gi = l * ns + s;
             const int b = gi & 1;
