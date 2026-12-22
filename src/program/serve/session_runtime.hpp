@@ -268,7 +268,7 @@ public:
                 return true;
             }
         }
-        const int n = drafts_ahead(T, max_window());
+        const int n = drafts_ahead(T - e0, max_window());   // forced prompt rows are not drafts the window used
         bool hooked = false;
         const std::function<void()> hook = [&] { hooked = true; after_launch(); };
         rt_.session().set_draft_launch_hook(&hook);
@@ -359,6 +359,7 @@ private:
     std::vector<Block> blocks_;
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
+    int forced_ = 0;   // the window's forced prompt rows before its emitted row
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
