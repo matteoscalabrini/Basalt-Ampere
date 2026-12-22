@@ -4,7 +4,7 @@
 
 It is engineered for **frontier 422B–552B mixture-of-experts (MoE) inference at up to 1M FP16 KV context** on multi-GPU Ampere + multi-socket/NPS4 AMD EPYC or Intel Xeon servers — eliminating both the Ampere FP8/MXFP4 Tensor-Core prefill bottleneck and the cross-socket NUMA memory-bandwidth wall during hybrid GPU+CPU decode, with **zero quality loss** (every kernel verified against FP64/FP32 parity suites and long-context needle retrieval).
 
-> **Branch layout:** `Basalt-Ampere-NUMA` (default) is cleanly rebased directly onto `dunkman/Basalt-Ampere` (`ampere-sm86`, `v0.10.0-ampere.1`) as a minimal, atomic 8-commit stack. Every Basalt model family builds under `-DCMAKE_CUDA_ARCHITECTURES=86`.
+> **Branch layout:** `Basalt-Ampere-NUMA` (default) is cleanly rebased onto `dunkman/Basalt-Ampere` (`ampere-sm86`, `v0.10.0-ampere.1`) with our atomic `sm_86` + 5-GPU + NUMA patch stack plus 24 cherry-picked `sm_86`-compatible upstream `jesdga95/basalt` `main` optimizations and fixes (2026-12-22). Every Basalt model family builds under `-DCMAKE_CUDA_ARCHITECTURES=86`.
 
 ---
 
@@ -16,11 +16,11 @@ It is engineered for **frontier 422B–552B mixture-of-experts (MoE) inference a
 
 | Workload | Context / Prompt | Prefill (`pp`) | Decode (`tg`) | Quality / Notes |
 |---|---|---:|---:|---|
-| Fresh-clone `v0.10.0` needle (`1K`) | 1,268 tok | 318 t/s | 38.9 t/s (`acc=80%`) | 4/4 needles PASS (`1K`–`78K`) |
-| Fresh-clone `v0.10.0` needle (`8K`) | 9,830 tok | 1,260 t/s | 51.2 t/s (`acc=80%`) | `0.0%` synchronous bus copy |
-| Fresh-clone `v0.10.0` needle (`16K`) | 19,594 tok | 1,804 t/s | 71.0 t/s (`acc=100%`) | `183.5 GiB` 8-node NUMA built in `4.43 s` |
-| Fresh-clone `v0.10.0` needle (`78K`) | 78,173 tok | **2,233.8 t/s** (`35.0 s`) | **76.9 t/s** (`acc=100%`, `dl=2.7`) | **CPU pool: `195.9 GB/s` on DDR4-2666** |
-| Fresh-clone `v0.10.0` sustained prose | 481 gen tok | — | **63.8 t/s** (`acc=59%`, `dl=2.1`) | `44.9%` VRAM hit, `2,270` async promos |
+| Live `v0.10.0+sync` needle (`1K`) | 1,268 tok | 315 t/s | 38.2 t/s (`acc=80%`) | 4/4 needles PASS (`1K`–`78K`) |
+| Live `v0.10.0+sync` needle (`8K`) | 9,830 tok | **1,294 t/s** (+2.7%) | **52.7 t/s** (+2.9%) | `0.0%` synchronous bus copy |
+| Live `v0.10.0+sync` needle (`16K`) | 19,594 tok | **1,853 t/s** (+2.7%) | 70.1 t/s (`acc=100%`) | `183.5 GiB` 8-node NUMA built in `4.45 s` |
+| Live `v0.10.0+sync` needle (`78K`) | 78,173 tok | **2,274 t/s** (`34.4 s`, +1.8%) | **78.8 t/s** (`acc=100%`, `dl=2.7`, +2.5%) | **CPU pool: `194.9–195.9 GB/s` on DDR4-2666** |
+| Live `v0.10.0+sync` sustained prose | 459 gen tok | — | **65.1 t/s** (`acc=58%`, `dl=2.0`, +2.0%) | `45.4%` VRAM hit, `2,204` async promos |
 | Synthetic needle sweep (`166K`) | 166,483 tok | **2,377.2 t/s** (peak 8K: **2,814**) | 84.1 t/s (58 tok) | 5/5 needles PASS (`1K`–`166K`) |
 | **Real diverse codebase (`16K`–`245K`)** | 245,940 tok | **1,892 t/s** avg (`2,220` @ 16K) | — | 251/261 active RAM experts |
 | **Real multimodal session (`467K` -> `480K`)** | 467,050 tok + 51 images | **1,238 t/s** full prompt | **111.1 t/s sustained** | **2,500 generated tokens at ~480K FP16 KV** |
@@ -31,10 +31,10 @@ It is engineered for **frontier 422B–552B mixture-of-experts (MoE) inference a
 
 | Workload | Context / Prompt | Prefill (`pp`) | Decode (`tg`) | Quality / Notes |
 |---|---|---:|---:|---|
-| Fresh-clone `v0.10.0` needle (`1K`) | 1,298 tok | 439 t/s | 45.5 t/s (`acc=65%`) | 3/3 needles PASS (`1K`–`80K`) |
-| Fresh-clone `v0.10.0` needle (`20K`) | 19,967 tok | 1,230 t/s | **46.6 t/s** (`acc=62%`) | `206.4 GiB` 8-node NUMA built in `2.94 s` |
-| Fresh-clone `v0.10.0` needle (`80K`) | 79,641 tok | **1,322 t/s** (`60.3 s`) | **45.0 t/s** (`acc=61%`) | **CPU pool: `89.4–96.8 GB/s`**, `0.0%` bus copy |
-| Fresh-clone `v0.10.0` sustained prose | 512 gen tok | — | **38.0 t/s** (`acc=45%`, `dl=1.6`) | `3,500` async GPU promotions |
+| Live `v0.10.0+sync` needle (`1K`) | 1,298 tok | 431 t/s | **46.7 t/s** (`acc=81%`, +2.6%) | 3/3 needles PASS (`1K`–`80K`) |
+| Live `v0.10.0+sync` needle (`20K`) | 19,967 tok | 1,222 t/s | **46.4 t/s** (`acc=70%`) | `206.4 GiB` 8-node NUMA built in `2.95 s` |
+| Live `v0.10.0+sync` needle (`80K`) | 79,641 tok | **1,327 t/s** (`60.0 s`) | **46.9 t/s** (`acc=64%`, +4.2%) | **CPU pool: `89.6–96.8 GB/s`**, `0.0%` bus copy |
+| Live `v0.10.0+sync` sustained prose | 512 gen tok | — | **39.2 t/s** (`acc=45%`, `dl=1.7`, +3.2%) | `3,482` async GPU promotions |
 | Synthetic needle sweep (`64K`) | 65,536 tok | **1,375.4 t/s** (+9.7%) | **43–49 t/s** | 3/3 needles PASS; 5-GPU RAM prefill offload |
 
 ---
@@ -65,25 +65,30 @@ This fork adds 7 focused, reviewable engineering changes cleanly on top of `dunk
      - `--bus-mode adaptive|cpu-only|no-floor`: control decode-time synchronous PCIe offload for RAM-resident expert misses (`cpu-only` removes synchronous `fetch_rows` decode stalls while keeping async GPU promotions and prefill DMA active).
 7. **Toolchain Portability (`CMakeLists.txt`)**
    - Adds a compile+assemble `CheckCXXSourceCompiles` probe for AVX-VNNI-INT8 (`vpdpbssd`) so Ubuntu 22.04 (`binutils 2.38`) builds cleanly with AVX2 fallback while newer toolchains (`binutils >= 2.40`) retain AVX-VNNI-INT8 automatically.
+8. **Upstream `jesdga95/basalt` `sm_86`-Native Performance & Stability Sync (2026-12-22, 24 commits)**
+   - **MXFP4 GPU decode:** double-buffered `cp.async.ca` + SMEM-staged `q8_1` + branchless `prmt.b32` `mx4_signed_pair` unpack (`mxfp4_cpasync.cuh`, `mxfp4_expert_staged.cuh`, plus empty-group staging fix).
+   - **DeepSeek-V4.1-Flash decode & prefill:** grouped `cp.async` DSpark MoE (`839 GB/s` on RTX 3090) + fused Markov head (`3.28×` batched), fused `swiglu_clamped_q8_1`, compact `WindowPlan` + batched `argmax_rows`, fused `mqa_merge` Q8_1 + KV load pipelining, register-cached `q_path` + optimized indexer top-k, early pinned-RAM expert staging during next-layer attention (`#3100`), split hand-off pipeline race fix (`#3579`), and `</think>` reasoning parser fixes.
+   - **Mistral 5 & core/serve:** one-launch prompt-chunk attention (`#3376`), bit-exact peer-card activation quantization (`#3333`), in-place one-row recurrent state (`#3324`), prompt-sort expert-ID elision, CPU expert pool atomic mode snapshot for late workers (extended to NUMA `mode 10`), loader mirrored-host reads, prompt-tail folding into the first decode window (`#3904`), and last-2s live decode tok/s reporting.
 
 ---
 
 ## Verification & Parity Status
 
-Verified on a fresh clone on 5× RTX 3090 (`sm_86`, CUDA 13.0, GCC 13.4, Ubuntu 22.04) — **11/11 CUDA, multi-GPU, and CPU suites PASS**:
+Verified on 5× RTX 3090 (`sm_86`, CUDA 13.0, GCC 13.4, Ubuntu 22.04) — **25/25 CUDA, multi-GPU, and CPU parity/stress suites + 165/165 Python serve tests PASS**:
 
 | Check / Suite | Result |
 |---|---|
 | `moe_mxfp8_test` (`sm_86` FP16-accum MXFP8/W4A8) | **PASS** (`max_h_mag=2.87e-4`, `max_down_mag=9.31e-4`, `non_finite=0`) |
 | `ampere_moe_fp4_test` (exhaustive FP4 decode & MoE) | **PASS** (all checks ok) |
-| `ds41_attn_index_parity` & `ds41_prefill_index_parity` | **PASS** (`0 / 24,576` selected index diffs, `rms_rel=7.97e-8`) |
-| `mistral5_sdsa_parity` (FP8/Int8/BF16 up to `nk=2048`) | **PASS** (all formats passed) |
-| `mistral5_kernels_parity` (`stream_step`, `gdp_scan_prompt`, `sdsa_attend`, `LR=16×131K`, `vision`, `head_screen`) | **PASS** (`gdp_scan_prompt` `1.55e-7` vs FP64 @ `1,651 µs` vs `2,824 µs`; `sdsa_attend_rows` `0.00e+00` vs chunked) |
-| `mistral5_peer_exchange_parity` (multi-GPU, 84 windows) | **PASS** (`0` bad rows, `0` bad choice lists across widths 1024 & 3072) |
-| `peer_share_parity` (multi-GPU fanout + reduced zero-copy + staging ring) | **PASS** (`reduced+zero_copy` `max rel=1.61e-7`, `stage_bufs=1/3/6` `max abs=0`, `cpu_copy=exact`) |
-| `native_expert_parity --mxfp4` & `--cpu-synthetic q6_K/q8_0` | **PASS** (`0 failures`, bitwise vs ggml across `nt=1..8`) |
-| `shipped_profiles_test`, `auto_plan_test` & `serve/tests/test_config.py` (73 tests) | **PASS** |
-| Repo hygiene (`gen.py --check`, `check_isa_isolation.py`, `check_stderr_logging.sh`, `check_cu_includes.sh`, `check_platform_boundary.sh`) | **PASS** (`0` leaked AVX-512, `0` platform violations in fork code) |
+| `ds41_dspark_parity` (grouped `cp.async` DSpark + fused Markov) | **PASS** (bitwise; `839 GB/s` 5×top-3 MoE on RTX 3090, `3.28×` batched Markov) |
+| `ds41_attn_mqa_parity`, `ds41_attn_out_parity`, `ds41_q_path_parity`, `ds41_ops_parity`, `ds41_norm_parity`, `dense_ops_parity` | **PASS** (`swiglu_clamped_q8_1` bitwise, `wo_a` `832.5 GB/s`, `argmax_rows` `739.1 GB/s`) |
+| `ds41_attn_index_parity`, `ds41_prefill_index_parity` & `prefill_plan_test` | **PASS** (`0 / 24,576` selected index diffs, `rms_rel=7.97e-8`) |
+| `iq_multi_parity` & `native_expert_parity` (`--mxfp4`, `--gateless`, `--lead-peer`, `--cpu-synthetic q6_K/q8_0`) | **PASS** (`0` failures; `--lead-peer` `0 / 3,145,728` blocks differing vs GPU 0) |
+| `mistral5_sdsa_parity`, `mistral5_kernels_parity` & `mistral5_peer_exchange_parity` | **PASS** (`gdp_scan_prompt` `1.55e-7` @ `1,652 µs` vs `2,826 µs`; `sdsa_attend_rows` `0.00e+00`; `0` bad rows / 84 windows) |
+| `peer_share_parity`, `expert_plan_cards_test` (5 cards) & `loader_test` | **PASS** (`reduced+zero_copy` `max rel=1.61e-7`, `stage_bufs=1/3/6` `max abs=0`) |
+| `pool_native_test` (603 runs) & `pool_stress` (63 workers + host, 20 s) | **PASS** (`33,624` batches, `426,163` idle jobs, `0` races / mismatches) |
+| `shipped_profiles_test`, `auto_plan_test` & `serve/tests` (`165` tests) | **PASS** |
+| Repo hygiene (`gen.py --check`, `check_isa_isolation.py`, `check_stderr_logging.sh`, `check_cu_includes.sh`) | **PASS** (`0` leaked AVX-512 functions) |
 
 ---
 
