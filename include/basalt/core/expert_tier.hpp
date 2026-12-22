@@ -385,6 +385,16 @@ public:
     prefill::PeerShare* share_for(int layer) const {
         return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
     }
+    /// Total peer prompt shares opened (one per peer card in peers(), 0 without MMQ peer shares).
+    int peer_share_count() const { return (int) shares_.size(); }
+    /// Prompt share for peer card index `card` in [0, peer_share_count()), or null.
+    prefill::PeerShare* peer_share_at(int card) const {
+        return (card >= 0 && (size_t) card < shares_.size()) ? shares_[(size_t) card].get() : nullptr;
+    }
+    /// Measured PCIe/SM rates for peer card index `card` in [0, peers().size()), or null.
+    const prefill::ShareRates* peer_card_rates(int card) const {
+        return (card >= 0 && (size_t) card < card_rates_.size()) ? &card_rates_[(size_t) card] : nullptr;
+    }
     /// Releases any temporary peer-side prompt reduction buffers across all second cards.
     void release_peer_reduce();
     /// Of a prompt layer's experts in pinned RAM (`ram_rows`, in the order the second card takes them), how many the second
@@ -684,7 +694,8 @@ private:
     }
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
-    std::vector<prefill::ShareRates> rates_;    ///< [layer]
+    std::vector<prefill::ShareRates> rates_;
+    std::vector<prefill::ShareRates> card_rates_;    ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_at_;   ///< v8: [layer * n_expert + expert], empty for a uniform model
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split

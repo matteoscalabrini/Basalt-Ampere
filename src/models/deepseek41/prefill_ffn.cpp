@@ -9,6 +9,8 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         if (p) p->close();
     stop_prefetch();
     if (copy_) cudaStreamSynchronize(copy_);
+    if (s_xq_) cudaStreamSynchronize(s_xq_);
+    if (s_ret_) cudaStreamSynchronize(s_ret_);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
     for (int i = 0; i < 2; ++i)
@@ -34,6 +36,15 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
     if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
     if (x_f16_ev_) cudaEventDestroy(x_f16_ev_);
+    if (ev_xq_quant_) cudaEventDestroy(ev_xq_quant_);
+    if (ev_xq_src_) cudaEventDestroy(ev_xq_src_);
+    if (ev_ret_ready_) cudaEventDestroy(ev_ret_ready_);
+    for (int i = 0; i < 2; ++i) {
+        if (ev_xq_ready_[i]) cudaEventDestroy(ev_xq_ready_[i]);
+        if (ev_ret_done_[i]) cudaEventDestroy(ev_ret_done_[i]);
+    }
+    if (s_xq_) cudaStreamDestroy(s_xq_);
+    if (s_ret_) cudaStreamDestroy(s_ret_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
     for (void* p : dev_) cudaFree(p);
@@ -308,7 +319,10 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
 
     const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
                            mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
-    if (!used.empty()) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+    if (!used.empty()) {
+        if (share.used_shared_xq) cudaStreamWaitEvent(st, ev_xq_quant_, 0);
+        else mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+    }
 
     // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
     int64_t pos = 0;
@@ -438,7 +452,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (!finish_share(share, stream, err)) return false;
     cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(h_done_[buf], st);
-    weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, share.peer_acc);
+    weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, share.peer_accs);
     return true;
 }
 

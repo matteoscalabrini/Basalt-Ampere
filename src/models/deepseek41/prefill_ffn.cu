@@ -46,6 +46,25 @@ __global__ void k_wsum_tokens(const float* rows, const int32_t* map, const float
     out[t * n + i] = s;
 }
 
+__global__ void k_wsum_tokens_multi(const float* rows, const int32_t* map, const float* w, int n_rows, int n, float* out,
+                                    PeerAccs extras) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t t = blockIdx.y;
+    const int32_t* mt = map + t * n_rows;
+    const float* wt = w + t * n_rows;
+    float s = 0.f;
+#pragma unroll
+    for (int e = 0; e < PeerAccs::kMax; ++e) {
+        if (e < extras.n) s += extras.ptr[e][t * n + i];
+    }
+    for (int k = 0; k < n_rows; ++k) {
+        const int32_t r = mt[k];
+        if (r >= 0) s += wt[k] * rows[(size_t) r * n + i];
+    }
+    out[t * n + i] = s;
+}
+
 __global__ void k_gather_f32_to_f16(const float* __restrict__ x, const int32_t* __restrict__ tok,
                                     uint16_t* __restrict__ dst, int64_t total, int n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -110,6 +129,18 @@ void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, 
                          void* stream, const float* extra) {
     if (n_tokens <= 0) return;
     k_wsum_tokens<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, map, w, n_rows, n, out, extra);
+}
+
+void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
+                         void* stream, const PeerAccs& extras) {
+    if (n_tokens <= 0) return;
+    if (extras.n <= 1) {
+        k_wsum_tokens<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(
+            rows, map, w, n_rows, n, out, extras.n == 1 ? extras.ptr[0] : nullptr);
+        return;
+    }
+    k_wsum_tokens_multi<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(
+        rows, map, w, n_rows, n, out, extras);
 }
 
 void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
