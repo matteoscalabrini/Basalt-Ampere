@@ -49,10 +49,25 @@ __device__ __forceinline__ uint32_t s8x2_bf16x2(uint32_t w) {
     return *reinterpret_cast<const uint32_t*>(&b);
 }
 
+/// One E4M3FN byte as exact IEEE FP16 bits (branchless 1-PRMT fast path for sm_80/sm_86).
+__device__ __forceinline__ uint32_t e4m3_half_sw(uint32_t c) {
+    const uint32_t s = (c & 0x80u) << 8;
+    const uint32_t a = c & 0x7fu;
+    const uint32_t norm = (a << 7) + 0x2000u;
+    const uint32_t sub = __byte_perm(0x1e1c1800u, 0x23222120u, a) << 8;
+    uint32_t body = (a < 8u) ? sub : norm;
+    body = (a == 0x7fu) ? 0x7e00u : body;
+    return s | body;
+}
+
 /// Two E4M3 codes (the low 16 bits) as an f16 pair, exactly.
 __device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
     return *reinterpret_cast<const uint32_t*>(&h);
+#else
+    return e4m3_half_sw(w & 0xFFu) | (e4m3_half_sw((w >> 8) & 0xFFu) << 16);
+#endif
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
