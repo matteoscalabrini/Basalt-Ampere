@@ -1,6 +1,7 @@
 // src/core/expert_tier_lookup.cpp - the routed-expert tiers' work of a token: the landing of the copies in flight, the
 // lookup of a layer's picks, the CPU rows, and the claims, fetches and promotions of copies.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/platform/numa.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
@@ -38,6 +39,7 @@ void ExpertTier::apply(const Pending& p) {
         ram_idx_[(size_t) p.layer * n_expert_ + p.out] = p.place;
         spare_[(size_t) p.layer] = ram_idx_[in];
         ram_idx_[in] = -1;
+        mark_numa_dirty(p.layer, p.place);
     }
 }
 
@@ -49,6 +51,7 @@ void ExpertTier::apply(const PeerMove& m) {
     ram_idx_[base + m.out] = m.place;
     spare_[(size_t) m.layer] = ram_idx_[base + m.in];
     ram_idx_[base + m.in] = -1;
+    mark_numa_dirty(m.layer, m.place);
 }
 
 // A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
@@ -155,7 +158,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.dev[i] = slot_ptr(s);
             lk.host[i] = nullptr;
             ++hits_;
-        } else if (!peers_.empty() && (lk.peer[i] = peer_for(layer)->slot_ptr(layer, e))) {
+        } else if (peer_for(layer) != nullptr && (lk.peer[i] = peer_for(layer)->slot_ptr(layer, e))) {
             lk.dev[i] = nullptr;
             lk.host[i] = nullptr;
             ++peer_hits_;
@@ -238,7 +241,7 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
         r.dev = slot_ptr(s);
         return r;
     }
-    if (!peers_.empty()) r.peer = peer_for(layer)->slot_ptr(layer, e);
+    if (auto* pc = peer_for(layer)) r.peer = pc->slot_ptr(layer, e);
     if (!r.peer && pinned(layer, e)) r.pinned = blob_of(layer, e);
     return r;
 }
@@ -274,6 +277,14 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
         cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
         cpu_jobs_[n].blob = lk.host[i];
+        if (numa_G_ > 0) {
+            const int32_t slot = ram_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) lk.experts[i]];
+            if (slot >= 0 && slot < numa_slots_) {
+                const size_t off = ((size_t) layer * (size_t) numa_slots_ + (size_t) slot) * numa_shard_stride_;
+                for (int g = 0; g < numa_G_; ++g) cpu_jobs_[n].numa_blobs[g] = numa_arenas_[g] + off;
+                cpu_jobs_[n].numa_dirty = numa_dirty_ptr(layer, slot);
+            }
+        }
         cpu_jobs_[n].nt = 1;
         cpu_jobs_[n].nact[0] = act_;
         cpu_jobs_[n].out[0] = rows + (size_t) i * (size_t) s_.n_embd;
@@ -318,6 +329,14 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
                 if (n == kMaxJobs) break;
                 cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
                 cpu_jobs_[n].blob = lk.host[i];
+                if (numa_G_ > 0) {
+                    const int32_t slot = ram_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) lk.experts[i]];
+                    if (slot >= 0 && slot < numa_slots_) {
+                        const size_t off = ((size_t) layer * (size_t) numa_slots_ + (size_t) slot) * numa_shard_stride_;
+                        for (int g = 0; g < numa_G_; ++g) cpu_jobs_[n].numa_blobs[g] = numa_arenas_[g] + off;
+                        if (j == start[i]) cpu_jobs_[n].numa_dirty = numa_dirty_ptr(layer, slot);
+                    }
+                }
                 ++n;
             }
             kernels::cpu::ExpertJobMulti& jb = cpu_jobs_[n - 1];
@@ -699,6 +718,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // on cold first misses so they offload the CPU without evicting warm VRAM slots; repeat misses still admit.
     const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
     int left = core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
+    const platform::DecodeBusMode bus_mode = platform::decode_bus_mode();
+    if (bus_mode == platform::DecodeBusMode::CpuOnly) left = 0;
+    else if (bus_mode == platform::DecodeBusMode::NoFloor && bus_share_[regime].load(std::memory_order_relaxed) <= 0.16f) left = 0;
     // A layer that sends every pinned miss over the bus pairs no CPU batch with it, so finish_cpu learns nothing and the
     // share freezes. Every 32nd such layer keeps its smallest miss on the CPU (near-zero overhead) to re-probe the split.
     if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;

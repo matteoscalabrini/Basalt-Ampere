@@ -10,6 +10,7 @@
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
+#include "basalt/platform/numa.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
 
@@ -107,6 +108,14 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         o.pool_affinity = text == "auto" ? basalt::kernels::cpu::PoolAffinity::Auto
                           : text == "all" ? basalt::kernels::cpu::PoolAffinity::All
                                           : basalt::kernels::cpu::PoolAffinity::PCores;   // p-cores
+        break;
+    case Flag::numa_shard:
+        basalt::platform::set_numa_shard_enabled(true);
+        break;
+    case Flag::bus_mode:
+        basalt::platform::set_decode_bus_mode(text == "cpu-only"   ? basalt::platform::DecodeBusMode::CpuOnly
+                                              : text == "no-floor" ? basalt::platform::DecodeBusMode::NoFloor
+                                                                   : basalt::platform::DecodeBusMode::Adaptive);
         break;
     case Flag::expert_cache: {
         const char* value = args.next(row.name);

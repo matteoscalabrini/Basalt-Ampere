@@ -157,7 +157,17 @@ else()
   set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2")
   # -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
   # only its AVX10.2 form encodes, so the assembler refuses it or emits an instruction AVX-512 CPUs do not run.
-  set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
+  # Probe both compiler and assembler (binutils < 2.40 on Ubuntu 22.04 rejects vpdpbssd even under GCC 13).
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mf16c -mavxvnniint8 -mno-avx512f")
+  check_cxx_source_compiles("#include <immintrin.h>\nint main(){ __m256i a=_mm256_setzero_si256(); a=_mm256_dpbssd_epi32(a,a,a); return _mm256_extract_epi32(a,0); }\n" BASALT_HAVE_AVXVNNIINT8)
+  unset(CMAKE_REQUIRED_FLAGS)
+  if(BASALT_HAVE_AVXVNNIINT8)
+    set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f;-DBASALT_NVFP4_VNNI_INT8=1")
+  else()
+    message(STATUS "Assembler/compiler lacks AVX-VNNI-INT8 (vpdpbssd); building nvfp4_avx2_vnni with AVX2 fallback")
+    set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mno-avx512f;-DBASALT_NVFP4_VNNI_INT8=0")
+  endif()
   set(_isa_avx1_flags "-mavx")
 endif()
 

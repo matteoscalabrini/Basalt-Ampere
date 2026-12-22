@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstring>
 
+#ifndef BASALT_NVFP4_VNNI_INT8
 #define BASALT_NVFP4_VNNI_INT8 1
+#endif
 #define BASALT_NVFP4_VNNI 0
 #define BASALT_NVFP4_EXPORT(name) name##_vnni
 #include "nvfp4_avx2_rows.inc"

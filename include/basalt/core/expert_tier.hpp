@@ -680,6 +680,17 @@ private:
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
+    // Opt-in multi-node row-sharded MXFP4 CPU shadow tier (--numa-shard / BASALT_NUMA_SHARD=1, unpinned MPOL_BIND)
+    int numa_G_ = 0;
+    int numa_slots_ = 0;
+    size_t numa_shard_stride_ = 0;
+    size_t numa_arena_bytes_ = 0;
+    uint8_t* numa_arenas_[8] = {};
+    std::vector<uint8_t> numa_dirty_;
+    void build_numa_shards();
+    void mark_numa_dirty(int layer, int32_t slot);
+    uint8_t* numa_dirty_ptr(int layer, int32_t slot);
+    void free_numa_shards();
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;

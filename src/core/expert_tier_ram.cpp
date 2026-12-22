@@ -1,6 +1,11 @@
 // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/platform/numa.hpp"
+
+#include <cstring>
+#include <thread>
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
@@ -52,13 +57,19 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                   peers_[c]->device(), se.c_str());
         }
     }
+    std::vector<int64_t> held_count((size_t) n_layers_, 0);
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
+        core::policy::Homes homes_l = homes_;
+        if (!peers_.empty() && peer_for(l) == nullptr) {
+            homes_l.peer = 0;
+            homes_l.ram = std::max(0, n_expert_ - homes_l.main - homes_l.file);
+        }
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
+            switch (core::policy::place_of_rank(homes_l, homes_l.main > 0 ? 0 : (int) base_n(l), r)) {
                 case core::policy::Place::Main: {
                     int32_t slot = -1;
                     if (base_cap_.empty()) {
@@ -100,6 +111,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             }
         }
         std::sort(held.begin(), held.end());
+        held_count[(size_t) l] = (int64_t) held.size();
         for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
     }
     if (cover_ <= 0 && device_home.empty()) return true;
@@ -124,7 +136,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 }
                 ram_compact_span_[(size_t) l] = off;
             } else {
-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+                spare_[(size_t) l] = (int32_t) std::max<int64_t>(cover_, held_count[(size_t) l]);   // one more RAM place per layer takes the experts on the move
             }
         }
     }
@@ -134,18 +146,20 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_allocations_.resize((size_t) n_layers_);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
-        if (cover_ <= 0) continue;
+        if (cover_ <= 0 && held_count[(size_t) l] <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (std::max<int64_t>(cover_, held_count[(size_t) l]) + 1);
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     const bool all_devices = !peers_.empty();
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
-        if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        if (cover_ <= 0 && held_count[(size_t) l] <= 0) continue;
+        const uint64_t span = ram_compact_[(size_t) l]
+                                  ? ram_compact_span_[(size_t) l]
+                                  : el.blob_bytes * (uint64_t) (std::max<int64_t>(cover_, held_count[(size_t) l]) + 1);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -194,7 +208,124 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    build_numa_shards();
     return true;
+}
+
+void ExpertTier::free_numa_shards() {
+    for (int g = 0; g < 8; ++g) {
+        if (numa_arenas_[g] != nullptr && numa_arena_bytes_ > 0) {
+            platform::free_numa_bound(numa_arenas_[g], numa_arena_bytes_);
+            numa_arenas_[g] = nullptr;
+        }
+    }
+    numa_G_ = 0;
+    numa_slots_ = 0;
+    numa_shard_stride_ = 0;
+    numa_arena_bytes_ = 0;
+    numa_dirty_.clear();
+}
+
+void ExpertTier::build_numa_shards() {
+    if (!platform::numa_shard_enabled()) return;
+    if (!pool_ || pool_->numa_groups() < 2 || homes_.file != 0 || cover_ <= 0 || !fmt_at_.empty() || fmt_.empty()) return;
+    const int G = pool_->numa_groups();
+    if (G > 8) return;
+    const auto& f0 = fmt_[0];
+    const bool gateless = f0.relu2_cap > 0.f;
+    if (f0.gu_type != GGML_TYPE_MXFP4 || f0.up_type != GGML_TYPE_MXFP4 || f0.d_type != GGML_TYPE_MXFP4 ||
+        f0.gu_act != GGML_TYPE_Q8_0 || f0.d_act != GGML_TYPE_Q8_0 ||
+        f0.n_ffk != f0.n_ff || (f0.n_ff % G != 0) || ((f0.n_ff / G) % 32 != 0) || (f0.n_embd % G != 0))
+        return;
+    int max_slot = cover_;
+    bool any_ram = false;
+    for (int l = 0; l < n_layers_; ++l) {
+        const auto& fl = fmt_[(size_t) l];
+        if (fl.gu_type != f0.gu_type || fl.up_type != f0.up_type || fl.d_type != f0.d_type ||
+            fl.gu_act != f0.gu_act || fl.d_act != f0.d_act ||
+            fl.n_ff != f0.n_ff || fl.n_embd != f0.n_embd || fl.gu_row != f0.gu_row ||
+            fl.up_row != f0.up_row || fl.d_row != f0.d_row || fl.relu2_cap != f0.relu2_cap)
+            return;
+        if (ram_[(size_t) l] == nullptr) continue;
+        if (ram_compact_[(size_t) l] != 0) return;
+        any_ram = true;
+        for (int e = 0; e < n_expert_; ++e) {
+            const int32_t s = ram_idx_[(size_t) l * (size_t) n_expert_ + (size_t) e];
+            if (s > max_slot) max_slot = s;
+        }
+    }
+    if (!any_ram) return;
+    const size_t g_ff = (size_t) f0.n_ff / (size_t) G;
+    const size_t g_d = (size_t) f0.n_embd / (size_t) G;
+    const size_t gate_b = g_ff * (gateless ? f0.up_row : f0.gu_row);
+    const size_t down_b = g_d * f0.d_row;
+    const size_t raw_shard = (gateless ? 1u : 2u) * gate_b + down_b;
+    const size_t stride = (raw_shard + 63u) & ~size_t(63u);
+    const int slots = max_slot + 1;
+    const size_t total_slots = (size_t) n_layers_ * (size_t) slots;
+    const size_t raw_arena = total_slots * stride;
+    const size_t arena_sz = (raw_arena + (2ull << 20) - 1) & ~((size_t)(2ull << 20) - 1);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> builders;
+    builders.reserve((size_t) G);
+    for (int g = 0; g < G; ++g) {
+        builders.emplace_back([&, g] {
+            const int pin_cpu = pool_->numa_first_cpu(g);
+            if (pin_cpu >= 0) (void) platform::pin_current_thread_to_cpu(pin_cpu);
+            const int nd = pool_->numa_node_id(g);
+            void* p = platform::alloc_numa_bound(arena_sz, nd);
+            if (!p) { ok.store(false); return; }
+            uint8_t* dst_base = (uint8_t*) p;
+            numa_arenas_[g] = dst_base;
+            for (int l = 0; l < n_layers_; ++l) {
+                if (ram_[(size_t) l] == nullptr) continue;
+                const auto& fl = fmt_[(size_t) l];
+                for (int e = 0; e < n_expert_; ++e) {
+                    const int32_t slot = ram_idx_[(size_t) l * (size_t) n_expert_ + (size_t) e];
+                    if (slot < 0 || slot >= slots) continue;
+                    const uint8_t* src = ram_[(size_t) l] + (size_t) slot * fl.bytes;
+                    uint8_t* dst = dst_base + ((size_t) l * (size_t) slots + (size_t) slot) * stride;
+                    if (gateless) {
+                        std::memcpy(dst, src + fl.up_off + (size_t) g * gate_b, gate_b);
+                        std::memcpy(dst + gate_b, src + fl.down_off + (size_t) g * down_b, down_b);
+                    } else {
+                        std::memcpy(dst, src + (size_t) g * gate_b, gate_b);
+                        std::memcpy(dst + gate_b, src + fl.up_off + (size_t) g * gate_b, gate_b);
+                        std::memcpy(dst + 2 * gate_b, src + fl.down_off + (size_t) g * down_b, down_b);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : builders) th.join();
+    if (!ok.load()) {
+        numa_arena_bytes_ = arena_sz;
+        free_numa_shards();
+        basalt::log::warn(s_.area.c_str(), "NUMA shadow tier allocation failed; falling back to default RAM tier");
+        return;
+    }
+    numa_G_ = G;
+    numa_slots_ = slots;
+    numa_shard_stride_ = stride;
+    numa_arena_bytes_ = arena_sz;
+    numa_dirty_.assign((size_t) n_layers_ * (size_t) slots, 0);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    basalt::log::info(s_.area.c_str(),
+                      "NUMA shadow tier %.1f GiB across %d nodes (%.1f GiB/node, MPOL_BIND) built in %.2f s",
+                      (double) G * (double) arena_sz / 1073741824.0, G, (double) arena_sz / 1073741824.0, sec);
+}
+
+void ExpertTier::mark_numa_dirty(int layer, int32_t slot) {
+    if (numa_G_ <= 0 || layer < 0 || layer >= n_layers_ || slot < 0 || slot >= numa_slots_) return;
+    numa_dirty_[(size_t) layer * (size_t) numa_slots_ + (size_t) slot] = 1;
+}
+
+uint8_t* ExpertTier::numa_dirty_ptr(int layer, int32_t slot) {
+    if (numa_G_ <= 0 || layer < 0 || layer >= n_layers_ || slot < 0 || slot >= numa_slots_) return nullptr;
+    const size_t idx = (size_t) layer * (size_t) numa_slots_ + (size_t) slot;
+    return numa_dirty_[idx] ? &numa_dirty_[idx] : nullptr;
 }
 
 // Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
@@ -277,7 +408,7 @@ void ExpertTier::close_fetch_scratch() {
 }
 
 bool ExpertTier::held(int layer, int e) const {
-    return res_[(size_t) layer * n_expert_ + e] >= 0 || (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e) != nullptr);
+    return res_[(size_t) layer * n_expert_ + e] >= 0 || (peer_for(layer) != nullptr && peer_for(layer)->slot_ptr(layer, e) != nullptr);
 }
 
 // The lossy routing flags' table, counters and zero row, once the slots are placed; off when every expert is held.
