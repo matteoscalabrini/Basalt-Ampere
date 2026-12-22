@@ -16,21 +16,26 @@ It is engineered for **frontier 422B–552B mixture-of-experts (MoE) inference a
 
 | Workload | Context / Prompt | Prefill (`pp`) | Decode (`tg`) | Quality / Notes |
 |---|---|---:|---:|---|
-| Synthetic needle sweep (`1K`) | 1,024 tok | 456.5 t/s | — | 5/5 needles PASS (1K–166K) |
-| Synthetic needle sweep (`8K`) | 8,192 tok | 1,518.5 t/s | — | Peak 8K chunk: **2,814 t/s** |
-| Synthetic needle sweep (`16K`) | 16,384 tok | 1,968.2 t/s | — | 71/261 active RAM experts |
-| Synthetic needle sweep (`64K`) | 65,536 tok | 2,292.6 t/s | — | Exact needle retrieval |
-| Synthetic needle sweep (`166K`) | 166,483 tok | **2,377.2 t/s** | 84.1 t/s (58 tok) | 42.8% VRAM hit rate |
+| Fresh-clone `v0.10.0` needle (`1K`) | 1,268 tok | 318 t/s | 38.9 t/s (`acc=80%`) | 4/4 needles PASS (`1K`–`78K`) |
+| Fresh-clone `v0.10.0` needle (`8K`) | 9,830 tok | 1,260 t/s | 51.2 t/s (`acc=80%`) | `0.0%` synchronous bus copy |
+| Fresh-clone `v0.10.0` needle (`16K`) | 19,594 tok | 1,804 t/s | 71.0 t/s (`acc=100%`) | `183.5 GiB` 8-node NUMA built in `4.43 s` |
+| Fresh-clone `v0.10.0` needle (`78K`) | 78,173 tok | **2,233.8 t/s** (`35.0 s`) | **76.9 t/s** (`acc=100%`, `dl=2.7`) | **CPU pool: `195.9 GB/s` on DDR4-2666** |
+| Fresh-clone `v0.10.0` sustained prose | 481 gen tok | — | **63.8 t/s** (`acc=59%`, `dl=2.1`) | `44.9%` VRAM hit, `2,270` async promos |
+| Synthetic needle sweep (`166K`) | 166,483 tok | **2,377.2 t/s** (peak 8K: **2,814**) | 84.1 t/s (58 tok) | 5/5 needles PASS (`1K`–`166K`) |
 | **Real diverse codebase (`16K`–`245K`)** | 245,940 tok | **1,892 t/s** avg (`2,220` @ 16K) | — | 251/261 active RAM experts |
 | **Real multimodal session (`467K` -> `480K`)** | 467,050 tok + 51 images | **1,238 t/s** full prompt | **111.1 t/s sustained** | **2,500 generated tokens at ~480K FP16 KV** |
 
-*Note on synthetic vs. real-world prefill:* Repetitive synthetic needle filler routes through fewer unique RAM experts per chunk (~71/261) than diverse real-world codebases (~251/261). Both measurements are reported above for transparency.
+*Note on synthetic vs. real-world prefill & DRAM efficiency:* Repetitive synthetic filler routes through fewer unique RAM experts per chunk (~71/261) than diverse real-world codebases (~251/261); both are reported above. During decode, the 8-node `MPOL_BIND` NUMA shadow tier sustains **`195.9 GB/s`** across `512.8 GB` of AVX2 MXFP4 expert matvecs on 16-channel DDR4-2666 (~57% of theoretical raw DRAM peak) with **`0.0%`** synchronous PCIe bus copy stalls.
 
-### Mistral 5 Flash 422B (MXFP4, `92×512`, MTP Drafter, 5-GPU Peer Offload)
+### Mistral 5 Flash 422B (MXFP4, `92×512`, MTP `spec=4`, 5-GPU Peer Offload)
 
 | Workload | Context / Prompt | Prefill (`pp`) | Decode (`tg`) | Quality / Notes |
 |---|---|---:|---:|---|
-| Needle sweep (`1K`–`64K`) | up to 65,536 tok | **1,375.4 t/s** (+9.7%) | **43–49 t/s** | 3/3 needles PASS; 5-GPU RAM prefill offload |
+| Fresh-clone `v0.10.0` needle (`1K`) | 1,298 tok | 439 t/s | 45.5 t/s (`acc=65%`) | 3/3 needles PASS (`1K`–`80K`) |
+| Fresh-clone `v0.10.0` needle (`20K`) | 19,967 tok | 1,230 t/s | **46.6 t/s** (`acc=62%`) | `206.4 GiB` 8-node NUMA built in `2.94 s` |
+| Fresh-clone `v0.10.0` needle (`80K`) | 79,641 tok | **1,322 t/s** (`60.3 s`) | **45.0 t/s** (`acc=61%`) | **CPU pool: `89.4–96.8 GB/s`**, `0.0%` bus copy |
+| Fresh-clone `v0.10.0` sustained prose | 512 gen tok | — | **38.0 t/s** (`acc=45%`, `dl=1.6`) | `3,500` async GPU promotions |
+| Synthetic needle sweep (`64K`) | 65,536 tok | **1,375.4 t/s** (+9.7%) | **43–49 t/s** | 3/3 needles PASS; 5-GPU RAM prefill offload |
 
 ---
 
@@ -65,16 +70,19 @@ This fork adds 7 focused, reviewable engineering changes cleanly on top of `dunk
 
 ## Verification & Parity Status
 
-Verified on `sm_86` (RTX 3090, CUDA 13.0, GCC 13.4, Ubuntu 22.04):
+Verified on a fresh clone on 5× RTX 3090 (`sm_86`, CUDA 13.0, GCC 13.4, Ubuntu 22.04) — **11/11 CUDA, multi-GPU, and CPU suites PASS**:
 
 | Check / Suite | Result |
 |---|---|
 | `moe_mxfp8_test` (`sm_86` FP16-accum MXFP8/W4A8) | **PASS** (`max_h_mag=2.87e-4`, `max_down_mag=9.31e-4`, `non_finite=0`) |
 | `ampere_moe_fp4_test` (exhaustive FP4 decode & MoE) | **PASS** (all checks ok) |
 | `ds41_attn_index_parity` & `ds41_prefill_index_parity` | **PASS** (`0 / 24,576` selected index diffs, `rms_rel=7.97e-8`) |
-| `mistral5_kernels_parity` (`stream_step`, `gdp_scan_prompt`, `sdsa_attend`) | **PASS** (`gdp_scan_prompt` `1.55e-7` vs FP64; `sdsa_attend_rows` `0.00e+00` vs chunked) |
-| `native_expert_parity --mxfp4` & `--cpu-synthetic q6_K/q8_0` | **PASS** (`0 failures`, bitwise vs ggml) |
-| `auto_plan_test` & `serve/tests/test_config.py` (73 tests) | **PASS** |
+| `mistral5_sdsa_parity` (FP8/Int8/BF16 up to `nk=2048`) | **PASS** (all formats passed) |
+| `mistral5_kernels_parity` (`stream_step`, `gdp_scan_prompt`, `sdsa_attend`, `LR=16×131K`, `vision`, `head_screen`) | **PASS** (`gdp_scan_prompt` `1.55e-7` vs FP64 @ `1,651 µs` vs `2,824 µs`; `sdsa_attend_rows` `0.00e+00` vs chunked) |
+| `mistral5_peer_exchange_parity` (multi-GPU, 84 windows) | **PASS** (`0` bad rows, `0` bad choice lists across widths 1024 & 3072) |
+| `peer_share_parity` (multi-GPU fanout + reduced zero-copy + staging ring) | **PASS** (`reduced+zero_copy` `max rel=1.61e-7`, `stage_bufs=1/3/6` `max abs=0`, `cpu_copy=exact`) |
+| `native_expert_parity --mxfp4` & `--cpu-synthetic q6_K/q8_0` | **PASS** (`0 failures`, bitwise vs ggml across `nt=1..8`) |
+| `shipped_profiles_test`, `auto_plan_test` & `serve/tests/test_config.py` (73 tests) | **PASS** |
 | Repo hygiene (`gen.py --check`, `check_isa_isolation.py`, `check_stderr_logging.sh`, `check_cu_includes.sh`, `check_platform_boundary.sh`) | **PASS** (`0` leaked AVX-512, `0` platform violations in fork code) |
 
 ---
