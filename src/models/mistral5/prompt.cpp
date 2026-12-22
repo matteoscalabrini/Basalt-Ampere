@@ -368,6 +368,7 @@ bool PromptPath::open_peer_ram_pf(int rows, int min_ring, std::vector<const void
     std::vector<std::vector<const void*>> peer_dn(peers.size(), std::vector<const void*>((size_t) NL * NE, nullptr));
     int tot_dev = 0, tot_res_peer = 0, tot_ram_peer = 0;
 
+    const bool split_on = tier->peer_split().on();
     for (int l = 0; l < NL; ++l) {
         const int pc = tier->peer_card_index(l);
         std::vector<int> ram_ids;
@@ -380,20 +381,26 @@ bool PromptPath::open_peer_ram_pf(int rows, int min_ring, std::vector<const void
                 main_dn[(size_t) l * NE + e] = src.dev + L.down_off;
                 main_dev_cnt_[(size_t) l]++;
                 ++tot_dev;
-            } else if (src.peer && pc >= 0 && (size_t) pc < peers.size()) {
-                owner_tab[(size_t) l * NE + e] = (uint8_t) (1 + pc);
-                peer_up[(size_t) pc][(size_t) l * NE + e] = src.peer;
-                peer_dn[(size_t) pc][(size_t) l * NE + e] = src.peer + L.down_off;
-                ++tot_res_peer;
+            } else if (src.peer) {
+                const int hc = tier->home_card(l, e);
+                if (hc >= 0 && (size_t) hc < peers.size()) {
+                    owner_tab[(size_t) l * NE + e] = (uint8_t) (1 + hc);
+                    peer_up[(size_t) hc][(size_t) l * NE + e] = src.peer;
+                    peer_dn[(size_t) hc][(size_t) l * NE + e] = src.peer + L.down_off;
+                    ++tot_res_peer;
+                } else {
+                    ram_ids.push_back(e);
+                }
             } else {
                 ram_ids.push_back(e);
             }
         }
-        // Distribute this layer's RAM experts across all peers != pc, weighted by probed H2D bandwidth
+        // Distribute this layer's RAM experts across all active peers (all peers when split_on, else != pc),
+        // weighted by probed H2D bandwidth.
         std::vector<int> active;
         double wsum = 0.0;
         for (size_t c = 0; c < peers.size(); ++c) {
-            if ((int) c == pc) continue;
+            if (!split_on && (int) c == pc) continue;
             active.push_back((int) c);
             wsum += (c < peer_bw_.size() ? (double) peer_bw_[c] : 1.0);
         }
@@ -406,14 +413,23 @@ bool PromptPath::open_peer_ram_pf(int rows, int min_ring, std::vector<const void
             size_t take = (idx + 1 == active.size()) ? (ram_ids.size() - pos)
                                                      : (size_t) std::llround((double) ram_ids.size() * (wc / wsum));
             take = std::min(take, ram_ids.size() - pos);
+            int cur_e0 = 0;
             for (size_t j = 0; j < take; j += kPeerSlice) {
                 const size_t j1 = std::min(take, j + kPeerSlice);
+                const bool is_last = (j1 == take);
                 const int gi = (int) pf.slices.size();
                 const int sl = gi % pf.ring_n;
                 PeerSlice ps;
                 ps.layer = l;
-                ps.e0 = ram_ids[pos + j];
-                ps.cnt = ram_ids[pos + j1 - 1] - ps.e0 + 1;
+                if (split_on) {
+                    ps.e0 = cur_e0;
+                    const int e_end = is_last ? NE : (ram_ids[pos + j1 - 1] + 1);
+                    ps.cnt = e_end - ps.e0;
+                    cur_e0 = e_end;
+                } else {
+                    ps.e0 = ram_ids[pos + j];
+                    ps.cnt = ram_ids[pos + j1 - 1] - ps.e0 + 1;
+                }
                 ps.list.reserve(j1 - j);
                 for (size_t m = j; m < j1; ++m) {
                     const int e = ram_ids[pos + m];
@@ -772,7 +788,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             return false;
         }
         use_peer_pf = true;
-    } else {
+    } else if (!tier->peer_split().on()) {
         // Try opening resident-only peer-GPU prefill: peer cards compute their own resident experts in place.
         std::vector<const void*> peer_up((size_t) NL * NE, nullptr), peer_dn((size_t) NL * NE, nullptr);
         for (int l = 0; l < NL; ++l) {
@@ -815,7 +831,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                                 err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
                                 return false;
                             }
-                            x.peer = src.peer, x.card = tier->peer_card_index(l), x.bk = nb++;
+                            x.peer = src.peer, x.card = tier->home_card(l, e), x.bk = nb++;
                         }
                         slice_ram_[(size_t) gi].push_back(x);
                     }
@@ -841,7 +857,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                             err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
                             return false;
                         }
-                        x.peer = src.peer, x.card = tier->peer_card_index(l), x.bk = nb++;
+                        x.peer = src.peer, x.card = tier->home_card(l, e), x.bk = nb++;
                     }
                     ram_[(size_t) l].push_back(x);
                 }
@@ -936,24 +952,26 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
 void PromptPath::issue_list(const std::vector<Staged>& list, int b) {
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
-    int card = -1;
+    // a layer's second-card homes are on one card, or on each of them with split homes; where a card reaches the main card its homes
+    // go card to card (below)
+    const size_t n_cards = m_.tier()->peers().size();
+    std::vector<char> on_card(n_cards, 0);
     for (const Staged& x : list)
-        if (!x.host) {
-            card = x.card;
-            break;
-        }
-    const bool direct = card >= 0 && !direct_.empty() && direct_[(size_t) card];
-    if (card >= 0 && !direct) {
-        cudaSetDevice(m_.tier()->peers()[(size_t) card]->device());
-        cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0);
+        if (!x.host) on_card[(size_t) x.card] = 1;
+    const auto direct_of = [&](size_t card) { return !direct_.empty() && direct_[card]; };
+    // otherwise a second card's homes go out to the bounce first, on its own link, once the copies in of this half before have landed
+    for (size_t card = 0; card < n_cards; ++card) {
+        if (!on_card[card] || direct_of(card)) continue;
+        cudaSetDevice(m_.tier()->peers()[card]->device());
+        cudaStreamWaitEvent(bounce_.st[card], copied_[b], 0);
         for (const Staged& x : list) {
-            if (x.host) continue;
+            if (x.host || x.card != (int) card) continue;
             batch_dst_.push_back(bounce_slot(b, x.bk));
             batch_src_.push_back(x.peer);
             batch_len_.push_back(x.bytes);
         }
-        flush_copies(cudaMemcpyDeviceToHost, bounce_.st[(size_t) card]);
-        cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]);
+        flush_copies(cudaMemcpyDeviceToHost, bounce_.st[card]);
+        cudaEventRecord(bounce_.out[card * 2 + b], bounce_.st[card]);
         cudaSetDevice(m_.device());
     }
     for (const Staged& x : list) {
@@ -967,24 +985,27 @@ void PromptPath::issue_list(const std::vector<Staged>& list, int b) {
             cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
         }
     }
-    flush_copies(cudaMemcpyHostToDevice, copy_);
-    if (direct) {
-        for (const Staged& x : list) {
-            if (x.host) continue;
-            batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
-            batch_src_.push_back(x.peer);
-            batch_len_.push_back(x.bytes);
+    flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
+    for (size_t card = 0; card < n_cards; ++card) {
+        if (!on_card[card]) continue;
+        if (direct_of(card)) {   // one hop: the second card's memory into the staging, on the main card's copy stream
+            for (const Staged& x : list) {
+                if (x.host || x.card != (int) card) continue;
+                batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
+                batch_src_.push_back(x.peer);
+                batch_len_.push_back(x.bytes);
+            }
+            flush_copies(cudaMemcpyDeviceToDevice, copy_);
+        } else {
+            cudaStreamWaitEvent(copy_, bounce_.out[card * 2 + b], 0);
+            for (const Staged& x : list) {
+                if (x.host || x.card != (int) card) continue;
+                batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
+                batch_src_.push_back(bounce_slot(b, x.bk));
+                batch_len_.push_back(x.bytes);
+            }
+            flush_copies(cudaMemcpyHostToDevice, copy_);
         }
-        flush_copies(cudaMemcpyDeviceToDevice, copy_);
-    } else if (card >= 0) {
-        cudaStreamWaitEvent(copy_, bounce_.out[(size_t) card * 2 + b], 0);
-        for (const Staged& x : list) {
-            if (x.host) continue;
-            batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
-            batch_src_.push_back(bounce_slot(b, x.bk));
-            batch_len_.push_back(x.bytes);
-        }
-        flush_copies(cudaMemcpyHostToDevice, copy_);
     }
     cudaEventRecord(copied_[b], copy_);
 }
@@ -1187,12 +1208,13 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         split_owner_ids(ids, is_peer_tab_ + (size_t) l * NE, pairs, np, pout, st);
         cudaEventRecord(lat_ready_, st);
         const int pc = m_.tier()->peer_card_index(l);
+        const bool split_on = m_.tier()->peer_split().on();
         const int F = g.n_ff_exp;
         for (int c = 0; c < np; ++c) {
             PeerPrefill& pf = peer_pf_[(size_t) c];
             const int gi0 = pf.layer_slice_beg[(size_t) l];
             const int gi1 = pf.layer_slice_end[(size_t) l];
-            const bool is_res = (c == pc);
+            const bool is_res = (gi0 >= gi1) && (split_on || c == pc);
             if (!is_res && gi0 >= gi1) continue;
             cudaSetDevice(pf.device);
             cudaStreamWaitEvent(pf.st, lat_ready_, 0);
