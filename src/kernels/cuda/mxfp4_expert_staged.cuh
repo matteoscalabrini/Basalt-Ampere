@@ -1,5 +1,6 @@
 // src/kernels/cuda/mxfp4_expert_staged.cuh - the MXFP4 expert kernels of the latent 768, n_ff 4096 shape
-// that stage their weight rows and the block's activations in shared memory by cp.async.
+// that stage their weight rows and the block's activations in shared memory by cp.async, and the gateless experts'
+// fused up + squared ReLU + q8_1 kernel of that latent width.
 //
 // The arithmetic is mxfp4_gu_pair24's and row_dot_multi's, in the same order, so the bits are those of the kernels they
 // replace; only where the operands come from changes: a row's bytes are in flight in one burst before the block needs
@@ -35,19 +36,28 @@ __device__ __forceinline__ void st_gu_pair24(const uint8_t* __restrict__ sw, con
     float s0[NC], s1[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) s0[c] = s1[c] = 0.0f;
+    {
+        const Split<39>::W w0 = mxfp4_load_smem<true, true>(sw, kbx_l, iqs);
+        const Split<39>::W w1 = mxfp4_load_smem<true, true>(sw + 408, kbx_l, iqs);
 #pragma unroll
-    for (int p = 0; p < 2; ++p) {
-        const int kbx = p * 16 + kbx_l;
-        if (kbx < 24) {
-            const Split<39>::W w0 = mxfp4_load_smem(sw, kbx, iqs);
-            const Split<39>::W w1 = mxfp4_load_smem(sw + 408, kbx, iqs);
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const Mxfp4Q8Half xh = st_load_q8_half(xs + c * 24 + kbx_l, iqs);
+                s0[c] += mxfp4_apply_q8_half(w0, xh);
+                s1[c] += mxfp4_apply_q8_half(w1, xh);
+            }
+        }
+    }
+    if (kbx_l < 8) {
+        const int kbx = 16 + kbx_l;
+        const Split<39>::W w0 = mxfp4_load_smem<true, true>(sw, kbx, iqs);
+        const Split<39>::W w1 = mxfp4_load_smem<true, true>(sw + 408, kbx, iqs);
 #pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                if (EXACT_N || c < n) {
-                    const Mxfp4Q8Half xh = st_load_q8_half(xs + c * 24 + kbx, iqs);
-                    s0[c] += mxfp4_apply_q8_half(w0, xh);
-                    s1[c] += mxfp4_apply_q8_half(w1, xh);
-                }
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const Mxfp4Q8Half xh = st_load_q8_half(xs + c * 24 + kbx, iqs);
+                s0[c] += mxfp4_apply_q8_half(w0, xh);
+                s1[c] += mxfp4_apply_q8_half(w1, xh);
             }
         }
     }
@@ -62,14 +72,15 @@ __device__ __forceinline__ void st_gu_pair24(const uint8_t* __restrict__ sw, con
     }
 }
 
-// The up rows alone as native_gu_mxfp4_pair24_kernel (Lg: a gateless expert's two halves), a warp four rows (two pairs, both
-// copies in flight) and the block's entries' activations staged once in shared memory.
+// The up rows alone as native_gu_mxfp4_pair24_kernel (Lg: a gateless expert's two halves), a warp four rows (two pairs,
+// staged per half-block as 16 contiguous rows) and the block's entries' activations staged once in shared memory.
 __global__ void __launch_bounds__(256) native_gu_staged_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
     NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up) {
+    constexpr int entries = 4;
     __shared__ alignas(16) uint8_t sw[8 * 1632];
-    __shared__ alignas(16) uint8_t sx[GRP_NC * 24 * 36];
+    __shared__ alignas(16) uint8_t sx[entries * 24 * 36];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     pdl_wait();
     const int ng = *n_groups;
@@ -77,20 +88,26 @@ __global__ void __launch_bounds__(256) native_gu_staged_kernel(
     const int R0 = 32 * (int) blockIdx.x + 4 * warp;   // the warp's first row of the 2 * n_ff
     const bool is_up = R0 >= L.n_ff;
     const int r0 = is_up ? R0 - (int) L.n_ff : R0;
-    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r0 * L.gu_row;
+    // A half block covers 16 contiguous rows, even when the up rows start in the middle of a block.
+    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) (r0 & ~15) * L.gu_row;
     float* dst = is_up ? up : gate;
+    const int x_slot = static_cast<int>(threadIdx.x >> 6);
+    const int x_u = static_cast<int>(threadIdx.x & 63);
+    bool ran = false;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        __syncthreads();
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        if (e0 >= e1) continue;   // only the entry loop commits and waits for the weight copies
+        if (e0 >= e1) continue;
+        if (ran) __syncthreads();
+        ran = true;
         const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + w_off;
-        for (int u = lane; u < 102; u += 32) mxfp4_cp_async_ca_16(sw + warp * 1632 + u * 16, src + u * 16);
-        for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e);
+        for (int u = threadIdx.x & 127; u < 4 * 102; u += 128)
+            mxfp4_cp_async_ca_16(sw + (warp / 4) * 4 * 1632 + u * 16, src + u * 16);
+        for (int e = e0; e < e1; e += entries) {
+            const int n = min(entries, e1 - e);
             if (e != e0) __syncthreads();
-            for (int u = threadIdx.x; u < n * 54; u += 256) {
-                const int c = u / 54, k = u % 54;
-                mxfp4_cp_async_ca_16(sx + c * 864 + k * 16, reinterpret_cast<const uint8_t*>(xq + (size_t) ent_tok[e + c] * 24) + k * 16);
+            if (x_u < 54 && x_slot < n) {
+                const uint8_t* xp = reinterpret_cast<const uint8_t*>(xq + (size_t) ent_tok[e + x_slot] * 24);
+                mxfp4_cp_async_ca_16(sx + x_slot * 864 + x_u * 16, xp + x_u * 16);
             }
             mxfp4_cp_async_commit();
             mxfp4_cp_async_wait<0>();
@@ -101,14 +118,44 @@ __global__ void __launch_bounds__(256) native_gu_staged_kernel(
                 const uint8_t* w = sw + warp * 1632 + pi * 816;
                 float* d = dst + (size_t) e * L.n_ff + r0 + 2 * pi;
                 if (n == 1) st_gu_pair24<1, true>(w, xs, 1, lane, d, (int) L.n_ff, 0);
-                else st_gu_pair24<GRP_NC, false>(w, xs, n, lane, d, (int) L.n_ff, 0);
+                else if (n == 2) st_gu_pair24<2, true>(w, xs, 2, lane, d, (int) L.n_ff, 0);
+                else st_gu_pair24<entries, false>(w, xs, n, lane, d, (int) L.n_ff, 0);
             }
         }
     }
 }
 
+__device__ __forceinline__ void st_down_copy_buf(uint8_t* buf, const uint8_t* src) {
+    // 8 contiguous rows * 2,176 B = 17,408 B = 1,088 x 16 B across 256 threads
+#pragma unroll
+    for (int u = 0; u < 4; ++u)
+        mxfp4_cp_async_ca_16(buf + (u * 256 + threadIdx.x) * 16, src + (u * 256 + threadIdx.x) * 16);
+    if (threadIdx.x < 64)
+        mxfp4_cp_async_ca_16(buf + (1024 + threadIdx.x) * 16, src + (1024 + threadIdx.x) * 16);
+}
+
+template<int NC>
+__device__ __forceinline__ void st_down_dot128(const uint8_t* __restrict__ wr, const block_q8_1* __restrict__ xs,
+                                               int lane, float (&s)[NC]) {
+    const int kbx_l = lane >> 1, iqs = (lane & 1) << 1;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+#pragma unroll 2
+    for (int p = 0; p < 8; ++p) {
+        const int kbx = p * 16 + kbx_l;
+        const Split<39>::W w = mxfp4_load_smem<true, true>(wr, kbx, iqs);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Mxfp4Q8Half xh = st_load_q8_half(xs + c * 128 + kbx, iqs);
+            s[c] += mxfp4_apply_q8_half(w, xh);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = warp_sum(s[c]);
+}
+
 // The down rows alone (n_ff 4096) as native_down_multi_kernel's generic path, each warp's row staged in shared memory by
-// cp.async first.
+// cp.async first, decoding directly from SMEM via 32-bit LDS and register prmt.b32 unpack with zero stack spills.
 template<bool DEP>
 __global__ void __launch_bounds__(256) native_down_staged_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                  const int32_t* __restrict__ grp_start,
@@ -116,49 +163,53 @@ __global__ void __launch_bounds__(256) native_down_staged_kernel(const unsigned 
                                                                  const int32_t* __restrict__ ent_dst,
                                                                  const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                                  float* __restrict__ out) {
+    // Staging three entries alongside eight weight rows takes 31,232 bytes.
+    // Three blocks can share an SM. Each row stays staged across all its entries.
+    constexpr int entries = 3;
     __shared__ alignas(16) uint8_t buf[kStBuf];
-    __shared__ alignas(16) uint8_t shq[GRP_NC * (kStNff / 32) * 36];
+    __shared__ alignas(16) uint8_t shq[entries * (kStNff / 32) * 36];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
     uint8_t* wr = buf + warp * kStDnBytes;
     pdl_wait();
+    if constexpr (DEP) pdl_launch_dependents();
     const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
     constexpr int hb = kStNff / 32;
     constexpr int kEntBytes = hb * 36;
+    const size_t w_off = L.down_off + (size_t) blockIdx.x * kStBuf;
+    bool ran = false;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        __syncthreads();
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        if (e0 >= e1) continue;   // only the entry loop commits and waits for the weight copies
-        const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off + (size_t) r * L.d_row;
-        for (int u = lane; u < kStDnBytes / 16; u += 32) mxfp4_cp_async_ca_16(wr + u * 16, src + u * 16);
-        for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e);
+        if (e0 >= e1) continue;
+        if (ran) __syncthreads();
+        ran = true;
+        st_down_copy_buf(buf, reinterpret_cast<const uint8_t*>(grp_ptr[g]) + w_off);
+        for (int e = e0; e < e1; e += entries) {
+            const int n = min(entries, e1 - e);
             if (e != e0) __syncthreads();   // every warp is done with the entries in shared memory
             const uint8_t* hs = reinterpret_cast<const uint8_t*>(hq) + (size_t) e * kEntBytes;
-            for (int u = threadIdx.x; u < n * kEntBytes / 16; u += 256) mxfp4_cp_async_ca_16(shq + u * 16, hs + u * 16);
+            const int chunks = n * (kEntBytes / 16);
+            for (int u = threadIdx.x; u < chunks; u += 256) mxfp4_cp_async_ca_16(shq + u * 16, hs + u * 16);
             mxfp4_cp_async_commit();
             mxfp4_cp_async_wait<0>();
             __syncthreads();
             const block_q8_1* xs = reinterpret_cast<const block_q8_1*>(shq);
             if (n == 1) {
-                const int off1[1] = {0};
                 float s1[1];
-                row_dot_multi<39, 1, true, false, 0>(wr, xs, off1, 1, hb, lane, s1);
+                st_down_dot128<1>(wr, xs, lane, s1);
                 if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
             } else if (n == 2) {
-                const int off2[2] = {0, hb};
                 float s2[2];
-                row_dot_multi<39, 2, true, false, 0>(wr, xs, off2, 2, hb, lane, s2);
-                if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
+                st_down_dot128<2>(wr, xs, lane, s2);
+                if (lane == 0) out[(size_t) ent_dst[e + 0] * L.n_embd + r] = s2[0];
+                if (lane == 1) out[(size_t) ent_dst[e + 1] * L.n_embd + r] = s2[1];
             } else {
-                int off[GRP_NC];
-#pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * hb;
-                float s[GRP_NC];
-                row_dot_multi<39, GRP_NC, false, false, 0>(wr, xs, off, n, hb, lane, s);
-#pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
-                    if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                float s3[3];
+                st_down_dot128<3>(wr, xs, lane, s3);
+                if (lane == 0) out[(size_t) ent_dst[e + 0] * L.n_embd + r] = s3[0];
+                if (lane == 1) out[(size_t) ent_dst[e + 1] * L.n_embd + r] = s3[1];
+                if (lane == 2) out[(size_t) ent_dst[e + 2] * L.n_embd + r] = s3[2];
             }
         }
     }
@@ -173,5 +224,5 @@ inline bool mxfp4_down_staged_usable(const NativeExpertLayout& L) {
            L.bytes % 16 == 0;
 }
 
-}  // namespace
-}  // namespace basalt::kernels
+}   // namespace
+}   // namespace basalt::kernels
