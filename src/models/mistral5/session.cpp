@@ -421,7 +421,8 @@ bool Session::settle(int64_t pos, std::string& err) {
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
     if (n == win_rows_) {
-        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+        if (!win_inplace_)
+            cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
     } else {
         for (const BlockWeights& b : m_.blocks())
             if (b.b.kind == Kind::Gdp)
@@ -449,6 +450,7 @@ bool Session::settle(int64_t pos, std::string& err) {
     }
     win_pos_ = pos;
     win_rows_ = 0;
+    win_inplace_ = false;
     return true;
 }
 
