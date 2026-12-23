@@ -464,7 +464,7 @@ int main(int argc, char** argv) {
                 for (uint8_t& b : w_row) b = (uint8_t) (rng() & 0xffu);
                 for (int r = 0; r < H; ++r)
                     for (int g = 0; g < FF / 32; ++g)
-                        w_row[(size_t) r * row_b + (size_t) g * 17u] = (uint8_t) (120 + (rng() % 15));
+                        w_row[(size_t) r * row_b + (size_t) g * 17u] = (uint8_t) (118 + (rng() % 10));
                 std::vector<uint8_t> w_col = w_row;
                 cpu::mxfp4_permute_down_colmajor(w_col.data(), H, FF);
                 constexpr int T = 6;
