@@ -624,13 +624,33 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
         }
     }
 
+    const int g_d = (int) f.n_embd / G;
+    const int g_d_r0 = g * g_d;
+    const size_t down_off_s = (size_t) (gateless ? 1u : 2u) * (size_t) g_ff * gu_row;
+    const bool sparse_down = gateless && cpu_avx2_ok() && mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
+
     if (numa_gu_left_[g].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        const size_t hq_off = (size_t) (g * (g_ff / 32)) * 34u;
-        for (int e = 0; e < n_exp; ++e) {
-            const ExpertJobMulti& j = mjobs_[e];
-            SplitBufMulti& sb = split_multi_[(size_t) e];
-            for (int t = 0; t < j.nt; ++t)
-                native_quant_q8_0_slice(sb.ff[t] + g_ff_r0, sb.hq[t] + hq_off, g_ff);
+        if (sparse_down) {
+            // Skip Q8_0 quantization of h (sparse W_down consumes FP32 sb.ff directly) and resync any dirty
+            // shadow down slices on node g before releasing node g's workers past the barrier.
+            const size_t down_b = (size_t) g_d * f.d_row;
+            const size_t src_off = f.down_off + (size_t) g_d_r0 * f.d_row;
+            for (int e = 0; e < n_exp; ++e) {
+                const ExpertJobMulti& j = mjobs_[e];
+                if (j.numa_dirty != nullptr) {
+                    uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g] + down_off_s);
+                    std::memcpy(dst, j.blob + src_off, down_b);
+                    mxfp4_permute_down_colmajor(dst, g_d, (int) f.n_ff);
+                }
+            }
+        } else {
+            const size_t hq_off = (size_t) (g * (g_ff / 32)) * 34u;
+            for (int e = 0; e < n_exp; ++e) {
+                const ExpertJobMulti& j = mjobs_[e];
+                SplitBufMulti& sb = split_multi_[(size_t) e];
+                for (int t = 0; t < j.nt; ++t)
+                    native_quant_q8_0_slice(sb.ff[t] + g_ff_r0, sb.hq[t] + hq_off, g_ff);
+            }
         }
         numa_nodes_ready_.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -638,28 +658,50 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
     while (numa_nodes_ready_.load(std::memory_order_acquire) < G)
         basalt::platform::cpu_relax();
 
-    const int g_d = (int) f.n_embd / G;
-    const int g_d_r0 = g * g_d;
-    const int wd_r0 = (g_d * lid) / gs;
-    const int wd_r1 = (g_d * (lid + 1)) / gs;
-    const size_t down_off_s = (size_t) (gateless ? 1u : 2u) * (size_t) g_ff * gu_row;
-    for (int e = 0; e < n_exp; ++e) {
-        const ExpertJobMulti& j = mjobs_[e];
-        if (j.numa_dirty != nullptr) {
-            const size_t d_row_off = (size_t) (g_d_r0 + wd_r0) * f.d_row;
-            const size_t n_d_b = (size_t) (wd_r1 - wd_r0) * f.d_row;
-            uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g] + down_off_s);
-            std::memcpy(dst + (size_t) wd_r0 * f.d_row, j.blob + f.down_off + d_row_off, n_d_b);
-            if (id == 0) *j.numa_dirty = 0;
+    if (sparse_down) {
+        // Partition all (expert, 64-row chunk) pairs across the node's workers, coalescing contiguous chunks of
+        // the same expert so active_groups() runs once per expert slice.
+        const int n_chunks = g_d / 64;
+        const int total_chunks = n_exp * n_chunks;
+        const int c0 = (total_chunks * lid) / gs;
+        const int c1 = (total_chunks * (lid + 1)) / gs;
+        int ci = c0;
+        while (ci < c1) {
+            const int e = ci / n_chunks;
+            const int ch_beg = ci % n_chunks;
+            const int ch_end = (std::min)(n_chunks, ch_beg + (c1 - ci));
+            const ExpertJobMulti& j = mjobs_[e];
+            SplitBufMulti& sb = split_multi_[(size_t) e];
+            const float* ffp[MAXT];
+            float* out_off[MAXT];
+            for (int t = 0; t < j.nt; ++t) {
+                ffp[t] = sb.ff[t];
+                out_off[t] = j.out[t] + g_d_r0;
+            }
+            mxfp4_256_sparse_down_rows(j.numa_blobs[g] + down_off_s, g_d, (int) f.n_ff, ffp, j.nt, out_off,
+                                       ch_beg * 64, ch_end * 64);
+            ci += (ch_end - ch_beg);
         }
-        SplitBufMulti& sb = split_multi_[(size_t) e];
-        const void* hqp[MAXT];
-        float* out_off[MAXT];
-        for (int t = 0; t < j.nt; ++t) {
-            hqp[t] = sb.hq[t];
-            out_off[t] = j.out[t] + g_d_r0;
+    } else {
+        const int wd_r0 = (g_d * lid) / gs;
+        const int wd_r1 = (g_d * (lid + 1)) / gs;
+        for (int e = 0; e < n_exp; ++e) {
+            const ExpertJobMulti& j = mjobs_[e];
+            if (j.numa_dirty != nullptr) {
+                const size_t d_row_off = (size_t) (g_d_r0 + wd_r0) * f.d_row;
+                const size_t n_d_b = (size_t) (wd_r1 - wd_r0) * f.d_row;
+                uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g] + down_off_s);
+                std::memcpy(dst + (size_t) wd_r0 * f.d_row, j.blob + f.down_off + d_row_off, n_d_b);
+            }
+            SplitBufMulti& sb = split_multi_[(size_t) e];
+            const void* hqp[MAXT];
+            float* out_off[MAXT];
+            for (int t = 0; t < j.nt; ++t) {
+                hqp[t] = sb.hq[t];
+                out_off[t] = j.out[t] + g_d_r0;
+            }
+            mxfp4_256_down_rows(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, hqp, j.nt, out_off, wd_r0, wd_r1);
         }
-        mxfp4_256_down_rows(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, hqp, j.nt, out_off, wd_r0, wd_r1);
     }
     done_.fetch_add(1, std::memory_order_release);
 }
@@ -1121,6 +1163,10 @@ void ExpertPool::finish_split_multi_native() {
     if (pend_tasks_ > 0) {
         drain(-1, pend_epoch_);
         wait_done(pend_tasks_);
+        if (mode_.load(std::memory_order_relaxed) == 10) {
+            for (int e = 0; e < fused_n_; ++e)
+                if (mjobs_[e].numa_dirty != nullptr) *mjobs_[e].numa_dirty = 0;
+        }
         hstate_.store(kIdle, std::memory_order_relaxed);
         hstate_ms_.store(now_ms(), std::memory_order_relaxed);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();

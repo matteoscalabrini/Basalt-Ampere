@@ -452,6 +452,69 @@ int main(int argc, char** argv) {
         cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
     }
     bad += check_dispatch();
+    // Column-major sparse W_down (AVX2): verify exact Mistral 5 Flash 8-node slice (192x2048) + 768x1024 against FP64
+    // and check 64-row chunk-split & multi-token batch bitwise invariance.
+    if constexpr (!basalt::platform::kArm64) {
+        if (cpu::cpu_avx2_ok()) {
+            const auto* dw = ggml_get_type_traits(GGML_TYPE_MXFP4);
+            for (const auto [H, FF] : std::initializer_list<std::pair<int, int>>{{192, 2048}, {768, 1024}}) {
+                const size_t row_b = ggml_row_size(GGML_TYPE_MXFP4, FF);
+                std::vector<uint8_t> w_row((size_t) H * row_b);
+                std::mt19937 rng(4051u + (unsigned) H);
+                for (uint8_t& b : w_row) b = (uint8_t) (rng() & 0xffu);
+                for (int r = 0; r < H; ++r)
+                    for (int g = 0; g < FF / 32; ++g)
+                        w_row[(size_t) r * row_b + (size_t) g * 17u] = (uint8_t) (120 + (rng() % 15));
+                std::vector<uint8_t> w_col = w_row;
+                cpu::mxfp4_permute_down_colmajor(w_col.data(), H, FF);
+                constexpr int T = 6;
+                std::uniform_real_distribution<float> ud(0.f, 1.f);
+                std::normal_distribution<float> nd(0.f, 0.25f);
+                std::vector<std::vector<float>> ff(T, std::vector<float>(FF, 0.f));
+                const float* ffp[T];
+                for (int t = 0; t < T; ++t) {
+                    for (int c = 0; c < FF; ++c)
+                        if (ud(rng) < 0.18f) ff[t][c] = std::abs(nd(rng));
+                    ffp[t] = ff[t].data();
+                }
+                std::vector<float> wrow(FF);
+                std::vector<std::vector<double>> ref(T, std::vector<double>(H, 0.0));
+                for (int r = 0; r < H; ++r) {
+                    dw->to_float(w_row.data() + (size_t) r * row_b, wrow.data(), FF);
+                    for (int t = 0; t < T; ++t) {
+                        double s = 0.0;
+                        for (int c = 0; c < FF; ++c) s += (double) wrow[c] * (double) ff[t][c];
+                        ref[t][r] = s;
+                    }
+                }
+                std::vector<std::vector<float>> single(T, std::vector<float>(H, 0.f));
+                for (int t = 0; t < T; ++t) {
+                    const float* f1[1] = {ffp[t]};
+                    float* o1[1] = {single[t].data()};
+                    cpu::mxfp4_256_sparse_down_rows(w_col.data(), H, FF, f1, 1, o1, 0, H);
+                }
+                double max_rel = 0.0;
+                int bit_diff = 0;
+                for (int nt : {1, 2, 3, 4, 6}) {
+                    std::vector<std::vector<float>> got(nt, std::vector<float>(H, -999.f));
+                    float* gp[T];
+                    for (int t = 0; t < nt; ++t) gp[t] = got[t].data();
+                    // Split across 64-row chunks just like drain_numa does
+                    for (int r0 = 0; r0 < H; r0 += 64)
+                        cpu::mxfp4_256_sparse_down_rows(w_col.data(), H, FF, ffp, nt, gp, r0, r0 + 64);
+                    for (int t = 0; t < nt; ++t)
+                        for (int r = 0; r < H; ++r) {
+                            if (std::memcmp(&got[t][r], &single[t][r], 4) != 0) ++bit_diff;
+                            const double err = std::abs((double) got[t][r] - ref[t][r]);
+                            const double rel = err / std::max(1.0, std::abs(ref[t][r]));
+                            if (rel > max_rel) max_rel = rel;
+                        }
+                }
+                std::printf("  sparse_down_avx2 (%dx%d): max_rel=%.2e bit_diff=%d\n", H, FF, max_rel, bit_diff);
+                if (max_rel > 1e-5 || bit_diff != 0) ++bad;
+            }
+        }
+    }
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();
     return bad ? 1 : 0;

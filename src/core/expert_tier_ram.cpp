@@ -2,6 +2,7 @@
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/platform/numa.hpp"
 
 #include <cstring>
@@ -319,6 +320,8 @@ void ExpertTier::build_numa_shards() {
     if (!any_ram) return;
     const size_t g_ff = (size_t) f0.n_ff / (size_t) G;
     const size_t g_d = (size_t) f0.n_embd / (size_t) G;
+    const bool sparse_down = gateless && kernels::cpu::cpu_avx2_ok() &&
+                             kernels::cpu::mxfp4_sparse_down_fits((int) g_d, (int) f0.n_ff);
     const size_t gate_b = g_ff * (gateless ? f0.up_row : f0.gu_row);
     const size_t down_b = g_d * f0.d_row;
     const size_t raw_shard = (gateless ? 1u : 2u) * gate_b + down_b;
@@ -352,6 +355,7 @@ void ExpertTier::build_numa_shards() {
                     if (gateless) {
                         std::memcpy(dst, src + fl.up_off + (size_t) g * gate_b, gate_b);
                         std::memcpy(dst + gate_b, src + fl.down_off + (size_t) g * down_b, down_b);
+                        if (sparse_down) kernels::cpu::mxfp4_permute_down_colmajor(dst + gate_b, (int) g_d, (int) fl.n_ff);
                     } else {
                         std::memcpy(dst, src + (size_t) g * gate_b, gate_b);
                         std::memcpy(dst + gate_b, src + fl.up_off + (size_t) g * gate_b, gate_b);
@@ -375,8 +379,9 @@ void ExpertTier::build_numa_shards() {
     numa_dirty_.assign((size_t) n_layers_ * (size_t) slots, 0);
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     basalt::log::info(s_.area.c_str(),
-                      "NUMA shadow tier %.1f GiB across %d nodes (%.1f GiB/node, MPOL_BIND) built in %.2f s",
-                      (double) G * (double) arena_sz / 1073741824.0, G, (double) arena_sz / 1073741824.0, sec);
+                      "NUMA shadow tier %.1f GiB across %d nodes (%.1f GiB/node, MPOL_BIND%s) built in %.2f s",
+                      (double) G * (double) arena_sz / 1073741824.0, G, (double) arena_sz / 1073741824.0,
+                      sparse_down ? ", sparse colmajor W_down" : "", sec);
 }
 
 void ExpertTier::mark_numa_dirty(int layer, int32_t slot) {
