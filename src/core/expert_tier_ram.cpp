@@ -2,6 +2,7 @@
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/platform/numa.hpp"
 

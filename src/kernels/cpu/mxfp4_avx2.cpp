@@ -47,7 +47,7 @@ constexpr int kMaxGroups = kMaxN / 32;
 
 inline __m256 e8m0_half_8(const uint8_t* p) {
     const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) p));
-    const __m256i normal = _mm256_slli_epi32(_mm_sub_epi32(e, _mm256_set1_epi32(1)), 23);
+    const __m256i normal = _mm256_slli_epi32(_mm256_sub_epi32(e, _mm256_set1_epi32(1)), 23);
     const __m256i sub_m = _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e);
     if (_mm256_testz_si256(sub_m, sub_m)) [[likely]] return _mm256_castsi256_ps(normal);
     const __m256i sub = _mm256_sllv_epi32(_mm256_set1_epi32(0x00200000), e);
