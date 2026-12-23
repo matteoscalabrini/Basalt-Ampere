@@ -63,6 +63,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ema_obs_.clear();
     std::vector<int32_t> device_home;   // [layer * n_expert + e] the slot of a home on either card, or -1
     if (homes_.main > 0 || homes_.peer > 0) device_home.assign((size_t) n_layers_ * n_expert_, -1);
+    const int peer_n = (s_.peer_layers > 0 && s_.peer_layers < n_layers_) ? s_.peer_layers : n_layers_;
     if (!peers_.empty()) {   // peer_owner_ keeps the global slot l * homes_.peer + n; each card numbers its own from 0
         ema_main_.assign((size_t) n_layers_, 0.0f);
         ema_peer_.assign((size_t) n_layers_, 0.0f);
@@ -70,7 +71,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
-            for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? n_layers_ : blocks_.hi[c]); ++l) {
+            for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? peer_n : blocks_.hi[c]); ++l) {
                 const int lead = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), homes_.ram);
                 for (int s = 0; s < homes_.peer; ++s) {
                     if (split_.on() && split_.card[(size_t) s] != c) continue;   // another card's slot
@@ -98,7 +99,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
         core::policy::Homes homes_l = homes_;
-        if (!peers_.empty() && !split_.on() && peer_for(l) == nullptr) {
+        if (!peers_.empty() && (l >= peer_n || (!split_.on() && peer_for(l) == nullptr))) {
             homes_l.peer = 0;
             homes_l.ram = std::max(0, n_expert_ - homes_l.main - homes_l.file);
         }
@@ -808,6 +809,7 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
     best_looks = std::numeric_limits<uint16_t>::max();
     for (int64_t s = (int64_t) layer * homes_.peer; s < (int64_t) (layer + 1) * homes_.peer; ++s) {
         const int32_t po = peer_owner_[(size_t) s];
+        if (po < 0) continue;
         const uint64_t st = stamp_[base + po];
         if (st == tick_) continue;
         if (!looks_.empty()) {
@@ -826,7 +828,7 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || spare_[(size_t) layer] < 0) return false;
+    if (homes_.peer == 0 || peer_card_index(layer) < 0 || spare_[(size_t) layer] < 0) return false;
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
     const int32_t slot = oldest_peer_slot(layer, oldest, best_looks);
@@ -865,7 +867,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
 
 void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     if (s_.diag_tier_frozen || peers_.empty() || homes_.peer == 0 || homes_.main != 0 || homes_.file != 0) return;
-    if (has_per_expert(layer) || !cuda_pinned(layer) || spare_[(size_t) layer] < 0) return;
+    if (peer_card_index(layer) < 0 || has_per_expert(layer) || !cuda_pinned(layer) || spare_[(size_t) layer] < 0) return;
     const uint32_t obs = ema_obs_[(size_t) layer];
     if (obs < 8u || (obs & 3u) != 0u) return;
     double main_gbps = 0.0, peer_gbps = 0.0;

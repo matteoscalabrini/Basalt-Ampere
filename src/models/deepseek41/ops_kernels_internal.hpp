@@ -70,13 +70,19 @@ struct CpuJoin {
 // The word a layer's weighted sum waits for is core::JoinWord: the host raises it once the CPU's and the second
 // card's rows landed, or on any way out, so the stream never waits for good.
 
-// Raises an armed second-card share on every way out before its plan, so the card never waits for good (the share
-// then has nothing to do).
-struct PeerArm {
-    core::PeerExperts* peer = nullptr;
-    ~PeerArm() {
+// Raises all armed second-card shares on every way out before their plan, so no card ever waits for good (an unraised
+// share then has nothing to do).
+struct PeerArms {
+    static constexpr int kMax = 8;
+    core::PeerExperts* peers[kMax] = {};
+    int count = 0;
+    void push(core::PeerExperts* p) {
+        if (p && count < kMax) peers[count++] = p;
+    }
+    ~PeerArms() {
         std::string e;
-        if (peer) peer->raise(0, nullptr, nullptr, e);
+        for (int i = 0; i < count; ++i)
+            if (peers[i]) peers[i]->raise(0, nullptr, nullptr, e);
     }
 };
 

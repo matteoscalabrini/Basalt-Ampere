@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -492,7 +493,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         s.peer_reserve_mib < 1408) {
         s.peer_reserve_mib = 1408;
     }
-    s.peer_split = req.gpus.cards.size() > 2;   // with several second cards, each holds a share of every layer
+    const char* ps_env = std::getenv("BASALT_PEER_SPLIT");
+    s.peer_split = (!ps_env || ps_env[0] != '0') && req.gpus.cards.size() > 2;   // with several second cards, each holds a share of every layer
     // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.
     if (req.gpus.cards.size() == 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
         req.peer_reserve_mib == model::flag_default::peer_reserve_mib && !req.resident_budget && req.diag_tier_ram < 0) {

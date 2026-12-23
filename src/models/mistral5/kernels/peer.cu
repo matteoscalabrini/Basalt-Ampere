@@ -19,13 +19,13 @@ void check(const char* what) {
         throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
 }
 
-// The main card's send of a layer to one second card (`which` 0: the link's card, 1: link.second): ids and rows into its memory, then (the
-// last block) the count (the first send only) and that card's flag. A layer with two cards sends to each in a launch of its own.
+// The main card's send of a layer to one second card (`which` 0: primary, 1: `second`, 2+i: `extra[i]`): ids and rows
+// into its memory, then (the last block) the count (the first send only) and that card's flag.
 __global__ void __launch_bounds__(kRingThreads) peer_send_kernel(PeerLink l, int which, const int32_t* __restrict__ ids,
                                                                  const float4* __restrict__ x, int pairs, int n4) {
     const int stride = gridDim.x * kRingThreads, first = blockIdx.x * kRingThreads + threadIdx.x;
-    int32_t* to_ids = which ? l.second.ids : l.ids;
-    float4* to = reinterpret_cast<float4*>(which ? l.second.lat : l.lat);
+    int32_t* to_ids = which == 0 ? l.ids : which == 1 ? l.second.ids : l.extra[which - 2].ids;
+    float4* to = reinterpret_cast<float4*>(which == 0 ? l.lat : which == 1 ? l.second.lat : l.extra[which - 2].lat);
     for (int i = first; i < pairs; i += stride) to_ids[i] = ids[i];
     for (int i = first; i < n4; i += stride) to[i] = x[i];
     __threadfence_system();
@@ -38,7 +38,8 @@ __global__ void __launch_bounds__(kRingThreads) peer_send_kernel(PeerLink l, int
             store_flag(l.sent, v);
             __threadfence_system();
         }
-        store_flag(which ? l.second.go : l.go, v);
+        unsigned long long* to_go = which == 0 ? l.go : which == 1 ? l.second.go : l.extra[which - 2].go;
+        store_flag(to_go, v);
     }
 }
 
@@ -46,8 +47,13 @@ constexpr int kWarmBlocks = 64;   // the blocks that pull the next weights into 
 
 __global__ void __launch_bounds__(kRingThreads) peer_wait_kernel(PeerLink l, const char* warm, size_t warm_bytes) {
     if (blockIdx.x == 0) {
-        if (threadIdx.x == 0 && !*l.lost && wait_flag(l.done, load_flag(l.sent), l.lost, 3) && l.second.done)
-            wait_flag(l.second.done, load_flag(l.sent), l.lost, 3);
+        if (threadIdx.x == 0 && !*l.lost) {
+            const unsigned long long want = load_flag(l.sent);
+            if (wait_flag(l.done, want, l.lost, 3) && l.second.done && wait_flag(l.second.done, want, l.lost, 3)) {
+                for (int i = 0; i < kMaxExtraPeerSides && l.extra[i].done; ++i)
+                    if (!wait_flag(l.extra[i].done, want, l.lost, 3)) break;
+            }
+        }
         return;
     }
     const size_t lines = warm_bytes / 128, per = (lines + gridDim.x - 2) / (gridDim.x - 1);
@@ -111,7 +117,12 @@ void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int row
     if (rows <= 0) return;
     if (rows > kPeerRows || rows * k > kPeerPairs || width % 4 != 0 || (uintptr_t) x % 16 != 0)
         throw std::runtime_error("mistral5 peer_send: rows, pairs or width");
-    for (int which = 0; which < (link.second.go ? 2 : 1); ++which) {
+    int n_sides = 1;
+    if (link.second.go) {
+        n_sides = 2;
+        for (int i = 0; i < kMaxExtraPeerSides && link.extra[i].go; ++i) ++n_sides;
+    }
+    for (int which = 0; which < n_sides; ++which) {
         peer_send_kernel<<<rows > 8 ? 16 : 4, kRingThreads, 0, (cudaStream_t) stream>>>(link, which, ids, reinterpret_cast<const float4*>(x),
                                                                                        rows * k, rows * width / 4);
         check("peer_send");

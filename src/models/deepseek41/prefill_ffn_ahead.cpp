@@ -134,7 +134,7 @@ bool PrefillFfnImpl::finish_host_reduce(const std::vector<ActivePeer>& peers, in
 
 // Solves min_k max(T_main, T_0, ..., T_{P-1}) across main GPU 0 and all P peer shares via binary search on makespan.
 void PrefillFfnImpl::plan_multi_peer_counts(int tl, int T, int ram_count, double rows_per_ram, int64_t main_home_rows,
-                                            double main_file_bytes, int owner_pc, int64_t peer_home_rows,
+                                            double main_file_bytes, const std::vector<int64_t>& peer_home_rows,
                                             bool use_main_lead, bool use_peer_lead, std::vector<int>& peer_takes) const {
     const int P = std::min(tier_->peer_share_count(), PeerAccs::kMax);
     peer_takes.assign((size_t) P, 0);
@@ -176,7 +176,7 @@ void PrefillFfnImpl::plan_multi_peer_counts(int tl, int T, int ram_count, double
         pi[(size_t) c].rows = rc->rows1;
         const double cap_s = (double) sh->stage_capacity() * blob / rc->link1;
         pi[(size_t) c].peer_lead = (use_peer_lead && lead > 0.0 && cap_s > 0.0) ? std::min(lead, cap_s) : 0.0;
-        pi[(size_t) c].home_rows = (c == owner_pc) ? peer_home_rows : 0;
+        pi[(size_t) c].home_rows = (size_t) c < peer_home_rows.size() ? peer_home_rows[(size_t) c] : 0;
         pi[(size_t) c].can_red = T > 0 && sh->can_reduce(T);
     }
 
@@ -502,22 +502,30 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         }
     }
 
-    const int P = use_mp ? std::min(tier_->peer_share_count(), PeerAccs::kMax) : 1;
+    const bool run_mp = use_mp && (T >= 32 || tier_->peer_split().on());
+    const int P = run_mp ? std::min(tier_->peer_share_count(), PeerAccs::kMax) : 1;
     std::vector<std::vector<int>> peer_lists((size_t) P);
     bool any_peer = false;
-    if (use_mp && T >= 32) {
+    if (run_mp) {
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
         const int owner_pc = tier_->peer_card_index(tl);
-        std::vector<int> ram, owner_home;
-        int64_t main_rows = 0, peer_rows = 0, ram_rows_sum = 0;
+        std::vector<int> ram;
+        std::vector<std::vector<int>> home_lists((size_t) P), ram_lists((size_t) P);
+        std::vector<int64_t> peer_home_rows((size_t) P, 0);
+        int64_t main_rows = 0, ram_rows_sum = 0;
         double main_bytes = 0.0;
         for (int e : used) {
             if (stays[(size_t) e]) continue;
             const core::ExpertTier::Source src = tier_->locate(tl, e);
             const int64_t c = (int64_t) by[(size_t) e].size();
-            if (src.peer && owner_pc >= 0 && owner_pc < P) {
-                owner_home.push_back(e);
-                peer_rows += c;
+            if (src.peer) {
+                const int hc = tier_->home_card(tl, e);
+                if (hc >= 0 && hc < P && tier_->peer_share_at(hc) != nullptr) {
+                    home_lists[(size_t) hc].push_back(e);
+                    peer_home_rows[(size_t) hc] += c;
+                } else {
+                    main_rows += c;
+                }
             } else if (src.pinned) {
                 ram.push_back(e);
                 ram_rows_sum += c;
@@ -527,22 +535,16 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
             }
         }
         std::reverse(ram.begin(), ram.end());
-        std::vector<int> owner_ram;
-        if (!ram.empty()) {
+        if (!ram.empty() && T >= 32) {
             std::vector<int> takes;
             const double avg_rows = (double) ram_rows_sum / (double) ram.size();
-            plan_multi_peer_counts(tl, T, (int) ram.size(), avg_rows, main_rows, main_bytes, owner_pc, peer_rows,
+            plan_multi_peer_counts(tl, T, (int) ram.size(), avg_rows, main_rows, main_bytes, peer_home_rows,
                                    /*use_main_lead=*/false, /*use_peer_lead=*/false, takes);
             size_t off = 0;
             for (int c = 0; c < P && off < ram.size(); ++c) {
                 const size_t k = std::min<size_t>((size_t) takes[(size_t) c], ram.size() - off);
-                if (c == owner_pc) {
-                    owner_ram.insert(owner_ram.end(), ram.begin() + (ptrdiff_t) off,
-                                     ram.begin() + (ptrdiff_t) (off + k));
-                } else {
-                    peer_lists[(size_t) c].insert(peer_lists[(size_t) c].end(), ram.begin() + (ptrdiff_t) off,
-                                                  ram.begin() + (ptrdiff_t) (off + k));
-                }
+                ram_lists[(size_t) c].insert(ram_lists[(size_t) c].end(), ram.begin() + (ptrdiff_t) off,
+                                             ram.begin() + (ptrdiff_t) (off + k));
                 off += k;
             }
             if (!mp_logged_ && tl == 0 && T >= 1024) {
@@ -550,20 +552,23 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
                 std::string dist = "main=" + std::to_string(main_ram);
                 for (int c = 0; c < P; ++c) dist += " p" + std::to_string(c) + "=" + std::to_string(takes[(size_t) c]);
                 basalt::log::info("basalt deepseek41",
-                                  "5-GPU peer prefill layer %d (T=%d, active_ram=%zu, owner=p%d, mode=dynamic, shared_act=%d, host_red=%d): %s",
-                                  il, T, ram.size(), owner_pc, (int) mp_shared_act_, (int) mp_host_reduce_, dist.c_str());
+                                  "5-GPU peer prefill layer %d (T=%d, active_ram=%zu, owner=p%d, split=%d, mode=dynamic, shared_act=%d, host_red=%d): %s",
+                                  il, T, ram.size(), owner_pc, (int) tier_->peer_split().on(), (int) mp_shared_act_,
+                                  (int) mp_host_reduce_, dist.c_str());
                 mp_logged_ = true;
             }
         }
-        // Interleave owner peer's RAM experts evenly among its zero-copy resident homes to overlap DMA with compute.
-        if (owner_pc >= 0 && owner_pc < P) {
-            auto& dst_list = peer_lists[(size_t) owner_pc];
-            dst_list.reserve(owner_home.size() + owner_ram.size());
+        // Interleave each peer's RAM experts evenly among its own zero-copy resident homes to overlap DMA with compute.
+        for (int c = 0; c < P; ++c) {
+            auto& dst_list = peer_lists[(size_t) c];
+            const auto& h_list = home_lists[(size_t) c];
+            const auto& r_list = ram_lists[(size_t) c];
+            dst_list.reserve(h_list.size() + r_list.size());
             size_t ri = 0, hi = 0;
-            const size_t nr = owner_ram.size(), nh = owner_home.size();
+            const size_t nr = r_list.size(), nh = h_list.size();
             while (ri < nr || hi < nh) {
-                if (hi == nh || (ri < nr && (ri + 1) * nh <= (hi + 1) * nr)) dst_list.push_back(owner_ram[ri++]);
-                else dst_list.push_back(owner_home[hi++]);
+                if (hi == nh || (ri < nr && (ri + 1) * nh <= (hi + 1) * nr)) dst_list.push_back(r_list[ri++]);
+                else dst_list.push_back(h_list[hi++]);
             }
         }
         for (int c = 0; c < P; ++c) {
@@ -579,7 +584,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
             if (stays[(size_t) e]) continue;
             const core::ExpertTier::Source src = tier_->locate(tl, e);
             const int64_t c = (int64_t) by[(size_t) e].size();
-            if (src.peer) {
+            if (src.peer && (!tier_->peer_split().on() || tier_->home_card(tl, e) == tier_->peer_card_index(tl))) {
                 peer_lists[0].push_back(e);
                 peer_rows += c;
             } else if (src.pinned) {
@@ -605,7 +610,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
 
     if (any_peer) {
         s.peer_stream = stream;
-        if (use_mp && T >= 32) {
+        if (run_mp) {
             int n_active = 0;
             for (int c = 0; c < P; ++c) n_active += !peer_lists[(size_t) c].empty();
             const int buf = il & 1;
@@ -701,12 +706,16 @@ void PrefillFfnImpl::plan_peer(bool main_lead) {
         const int64_t each = (int64_t) T * K / NE;
         const int owner_pc = use_mp ? tier_->peer_card_index(l) : 0;
         std::vector<int> ram;
+        std::vector<int64_t> peer_home_rows((size_t) P, 0);
         int64_t main_rows = 0, peer_rows = 0;
         double main_bytes = 0.0;
         for (int e = NE - 1; e >= 0; --e) {
             const core::ExpertTier::Source src = tier_->locate(l, e);
             if (src.peer) {
-                on_peer_[(size_t) l][(size_t) e] = (int8_t) (owner_pc >= 0 && owner_pc < P ? owner_pc : 0);
+                const int hc = use_mp ? tier_->home_card(l, e) : 0;
+                const int pc = (hc >= 0 && hc < P) ? hc : 0;
+                on_peer_[(size_t) l][(size_t) e] = (int8_t) pc;
+                peer_home_rows[(size_t) pc] += each;
                 peer_rows += each;
             } else if (src.pinned) {
                 ram.push_back(e);
@@ -717,7 +726,7 @@ void PrefillFfnImpl::plan_peer(bool main_lead) {
         }
         if (use_mp) {
             std::vector<int> takes;
-            plan_multi_peer_counts(l, T, (int) ram.size(), each_d, main_rows, main_bytes, owner_pc, peer_rows,
+            plan_multi_peer_counts(l, T, (int) ram.size(), each_d, main_rows, main_bytes, peer_home_rows,
                                    /*use_main_lead=*/main_lead, /*use_peer_lead=*/true, takes);
             size_t off = 0;
             for (int c = 0; c < P && off < ram.size(); ++c) {
@@ -730,9 +739,9 @@ void PrefillFfnImpl::plan_peer(bool main_lead) {
                 std::string dist = "main=" + std::to_string(main_ram);
                 for (int c = 0; c < P; ++c) dist += " p" + std::to_string(c) + "=" + std::to_string(takes[(size_t) c]);
                 basalt::log::info("basalt deepseek41",
-                                  "5-GPU peer prefill layer %d (T=%d, ram=%zu, owner=p%d, mode=%s, shared_act=%d, host_red=%d): %s",
-                                  tier_lo_ + l, T, ram.size(), owner_pc, main_lead ? "ahead" : "prestage",
-                                  (int) mp_shared_act_, (int) mp_host_reduce_, dist.c_str());
+                                  "5-GPU peer prefill layer %d (T=%d, ram=%zu, owner=p%d, split=%d, mode=%s, shared_act=%d, host_red=%d): %s",
+                                  tier_lo_ + l, T, ram.size(), owner_pc, (int) tier_->peer_split().on(),
+                                  main_lead ? "ahead" : "prestage", (int) mp_shared_act_, (int) mp_host_reduce_, dist.c_str());
             }
         } else {
             const int take = peer_count(l, std::vector<int64_t>(ram.size(), each), main_rows, main_bytes, peer_rows, T,

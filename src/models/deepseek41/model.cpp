@@ -323,6 +323,11 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         sp.max_blob_bytes = max_stq_blob;
         s.peer_prefill_reserve_bytes = StqPeerPrefill::min_reserve_bytes(sp);
     }
+    bool any_per_expert = false;
+    for (const auto& tl : s.layers) any_per_expert = any_per_expert || tl.has_per_expert();
+    const char* ps_env = std::getenv("BASALT_PEER_SPLIT");
+    s.peer_split = (!ps_env || ps_env[0] != '0') && cards() == 1 && s.gpus.cards.size() > 2 &&
+                   !has_stq_layer && !any_per_expert;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not
     // idempotent, a second call would overwrite its pointers and leak the first allocation - and the second card's

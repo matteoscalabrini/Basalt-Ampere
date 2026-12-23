@@ -160,6 +160,13 @@ struct PeerDirect::Impl {
                 x.second.lat = s.lat + (size_t) l * kPeerRows * LT;
                 x.second.done = done_of(i) + (size_t) l * kPeerFlagStride;
                 x.second.rows = rows_of(i);
+            } else if (slot - 2 < kMaxExtraPeerSides) {
+                PeerSide& ex = x.extra[slot - 2];
+                ex.go = s.go + (size_t) l * kPeerFlagStride;
+                ex.ids = s.ids + (size_t) l * kPeerPairs;
+                ex.lat = s.lat + (size_t) l * kPeerRows * LT;
+                ex.done = done_of(i) + (size_t) l * kPeerFlagStride;
+                ex.rows = rows_of(i);
             }
             ++slot;
         }
@@ -363,8 +370,8 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Pack&
         p.sides[(size_t) c].layers.push_back(l);
     }
     if (tier.peer_split().on()) {   // every card holds a share of every layer: every layer runs a chain on each of them
-        if (peers.size() > 2) {
-            why = "more than two second cards share a layer";
+        if (peers.size() > (size_t) (2 + kMaxExtraPeerSides)) {
+            why = "too many second cards share a layer";
             return nullptr;
         }
         for (Impl::Side& s : p.sides) {

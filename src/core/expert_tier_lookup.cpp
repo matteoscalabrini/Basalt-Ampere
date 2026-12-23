@@ -268,7 +268,7 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
 }
 
 int ExpertTier::home_card(int layer, int e) const {
-    if (peers_.empty()) return -1;
+    if (peers_.empty() || layer < 0 || layer >= (int) layer_card_.size() || layer_card_[(size_t) layer] < 0) return -1;
     if (!split_.on()) {
         const int c = layer_card_[(size_t) layer];
         return peers_[(size_t) c]->has(layer, e) ? c : -1;

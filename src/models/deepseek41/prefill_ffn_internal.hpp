@@ -387,7 +387,7 @@ private:
     bool finish_host_reduce(const std::vector<ActivePeer>& peers, int buf, int T, float* sum_dst, cudaStream_t st,
                             PeerAccs& accs, std::string& err);
     void plan_multi_peer_counts(int tl, int T, int ram_count, double rows_per_ram, int64_t main_home_rows,
-                                double main_file_bytes, int owner_pc, int64_t peer_home_rows, bool use_main_lead,
+                                double main_file_bytes, const std::vector<int64_t>& peer_home_rows, bool use_main_lead,
                                 bool use_peer_lead, std::vector<int>& peer_takes) const;
     prefill::PeerShare::Layer share_layer(int il) const;
     bool start_peer_on(prefill::PeerShare* sh, int il, int T, const float* x, const float* w,
