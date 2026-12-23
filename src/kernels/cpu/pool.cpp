@@ -627,7 +627,11 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
     const int g_d = (int) f.n_embd / G;
     const int g_d_r0 = g * g_d;
     const size_t down_off_s = (size_t) (gateless ? 1u : 2u) * (size_t) g_ff * gu_row;
-    const bool sparse_down = gateless && cpu_avx2_ok() && mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
+    static const bool sparse_down_opt = [] {
+        const char* e = std::getenv("BASALT_NUMA_SPARSE_DOWN");
+        return e && e[0] == '1';
+    }();
+    const bool sparse_down = sparse_down_opt && gateless && cpu_avx2_ok() && mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
 
     if (numa_gu_left_[g].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         if (sparse_down) {

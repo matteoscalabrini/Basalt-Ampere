@@ -18,6 +18,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <string>
@@ -322,7 +323,8 @@ void ExpertTier::build_numa_shards() {
     if (!any_ram) return;
     const size_t g_ff = (size_t) f0.n_ff / (size_t) G;
     const size_t g_d = (size_t) f0.n_embd / (size_t) G;
-    const bool sparse_down = gateless && kernels::cpu::cpu_avx2_ok() &&
+    const char* sd_env = std::getenv("BASALT_NUMA_SPARSE_DOWN");
+    const bool sparse_down = (sd_env && sd_env[0] == '1') && gateless && kernels::cpu::cpu_avx2_ok() &&
                              kernels::cpu::mxfp4_sparse_down_fits((int) g_d, (int) f0.n_ff);
     const size_t gate_b = g_ff * (gateless ? f0.up_row : f0.gu_row);
     const size_t down_b = g_d * f0.d_row;
