@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "models/deepseek41/ds41_timing.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -24,6 +25,9 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         return false;
     }
     cudaStream_t st = (cudaStream_t) stream;
+    Ds41Timing& prof = Ds41Timing::get();
+    const bool do_prof = prof.enabled;
+    Ds41Timing::Clock::time_point tp0 = do_prof ? Ds41Timing::Clock::now() : Ds41Timing::Clock::time_point{};
     // Submit pending copies before arming the next share(s).
     const bool split_peers = tier_->peer_split().on();
     core::PeerExperts* active_peers[PeerArms::kMax] = {};
@@ -46,7 +50,9 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             armed.push(active_peers[c]);
         }
     }
+    if (do_prof) { prof.us_peer_arm += Ds41Timing::since_us(tp0); tp0 = Ds41Timing::Clock::now(); }
     await_ids(st, T * K);
+    if (do_prof) { prof.us_await_ids += Ds41Timing::since_us(tp0); tp0 = Ds41Timing::Clock::now(); }
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
@@ -114,10 +120,34 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     core::JoinWord jw;
     CpuJoin join;
+    if (do_prof) {
+        ++prof.layers;
+        if (cpu) ++prof.layers_cpu;
+        if (on_peer) ++prof.layers_peer;
+        int n_g0 = 0, n_pr = 0, n_cp = 0;
+        int pc_cnt[8] = {};
+        for (int i = 0; i < nu; ++i) {
+            if (lk.dev[i]) ++n_g0;
+            else if (lk.peer[i]) {
+                ++n_pr;
+                int hc = split_peers ? (lk.fetched[i] ? tier_->peer_card_index(tl) : tier_->home_card(tl, uniq[i])) : 0;
+                if (hc >= 0 && hc < 8) ++pc_cnt[hc];
+            } else if (!lk.dropped[i]) ++n_cp;
+        }
+        int mxp = 0;
+        for (int c = 0; c < 8; ++c) if (pc_cnt[c] > mxp) mxp = pc_cnt[c];
+        if (n_g0 > 0) ++prof.layers_gpu0;
+        prof.sum_uniq += (uint64_t) nu;
+        prof.sum_gpu0_exp += (uint64_t) n_g0;
+        prof.sum_peer_exp += (uint64_t) n_pr;
+        prof.sum_cpu_exp += (uint64_t) n_cp;
+        prof.sum_max_peer_card += (uint64_t) mxp;
+    }
     if (cpu) {
         tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
         join.tier = tier_.get();
     }
+    if (do_prof) { prof.us_lookup_raise += Ds41Timing::since_us(tp0); tp0 = Ds41Timing::Clock::now(); }
 
     // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed.
     // Pack only active words: [ptr(2*ng) | start(ng+1) | ng(1) | dst(ne) | tok(ne)]. ptr starts at offset 0 (8-byte
@@ -335,6 +365,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         overlap_ctx_ = nullptr;
         overlap_ok = fn(ctx);
     }
+    if (do_prof) { prof.us_gpu_launch += Ds41Timing::since_us(tp0); tp0 = Ds41Timing::Clock::now(); }
     // the CPU's share ran while the GPU works; its rows land in their rows
     if (cpu) join.now();
     if (reading) {
@@ -343,12 +374,15 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         join.tier = tier_.get();
         join.now();
     }
+    if (do_prof) { prof.us_cpu_join += Ds41Timing::since_us(tp0); tp0 = Ds41Timing::Clock::now(); }
     if (cpu || reading) tier_->promote(tl, lk);
     for (int c = 0; c < n_peers; ++c)
         if (!active_peers[c]->finish(nullptr, err)) return false;
+    if (do_prof) { prof.us_peer_finish += Ds41Timing::since_us(tp0); tp0 = Ds41Timing::Clock::now(); }
     jw.raise();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
+    if (do_prof) { prof.us_pump_tail += Ds41Timing::since_us(tp0); }
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
     sc_->ids_read = false;
     return overlap_ok;

@@ -1,5 +1,6 @@
 // src/models/deepseek41/session_step.cpp - Session single-token stepping: the Engram rows, head and tail enqueue, graph run, step and rewind.
 #include "models/deepseek41/session_internal.hpp"
+#include "models/deepseek41/ds41_timing.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -274,6 +275,10 @@ void Session::sync_rewind(int64_t pos) {
 
 // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
 bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out) {
+    Ds41Timing& prof = Ds41Timing::get();
+    const bool do_prof = prof.enabled && want_out;
+    const auto win_t0 = do_prof ? Ds41Timing::Clock::now() : Ds41Timing::Clock::time_point{};
+    auto stage_t0 = win_t0;
     const size_t n = (size_t) g_.n_embd;
     struct EndOnFirst {   // every entry point is served from the first card: the window ends where it began
         Session& s;
@@ -343,6 +348,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     const auto engram_rows = [&](size_t k) { return engram_rows_of(k, T, err); };
     const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
 
+    if (do_prof) { prof.us_setup += Ds41Timing::since_us(stage_t0); }
     for (int il = 0; il < g_.n_layers; ++il) {
         const int card_run = m_.card_of(il);   // the card current runs this layer
         if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
@@ -395,7 +401,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
+            const auto hl_t0 = do_prof ? Ds41Timing::Clock::now() : Ds41Timing::Clock::time_point{};
             if (!run_head(il, pos, token, tail_pending, T)) return false;
+            if (do_prof) prof.us_head_launch += Ds41Timing::since_us(hl_t0);
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             tail_pending = true;
@@ -471,6 +479,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (deferred_eng < en.layers.size() && !def_eng.ran && !run_deferred(&def_eng)) return fail(err);
         }
     }
+    if (do_prof) stage_t0 = Ds41Timing::Clock::now();
     if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
     if (!want_out && !next && !logits_out) {
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
@@ -483,6 +492,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     dump("hc_out", -1, pos, cur_, n * sizeof(float));
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
     dump("result_norm", -1, pos, normed_, n * sizeof(float));
+    if (do_prof) { prof.us_final_tail += Ds41Timing::since_us(stage_t0); stage_t0 = Ds41Timing::Clock::now(); }
     const DevTensor* head = m_.tensor("output.weight");
     if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
     if (can_use_vhead(T, logits_out != nullptr)) {
@@ -505,6 +515,13 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
         if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         DS_CUDA(core::window_sync::host_sync(stream_));
+        if (do_prof) {
+            prof.us_lm_head += Ds41Timing::since_us(stage_t0);
+            prof.us_window_total += Ds41Timing::since_us(win_t0);
+            ++prof.windows;
+            prof.tokens += (uint64_t) T;
+            prof.maybe_report(false);
+        }
         std::copy(h_next_, h_next_ + T, next);
         return true;
     }
@@ -518,6 +535,13 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (logits_out)
         DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     DS_CUDA(core::window_sync::host_sync(stream_));
+    if (do_prof) {
+        prof.us_lm_head += Ds41Timing::since_us(stage_t0);
+        prof.us_window_total += Ds41Timing::since_us(win_t0);
+        ++prof.windows;
+        prof.tokens += (uint64_t) T;
+        prof.maybe_report(false);
+    }
     if (next) *next = *h_next_;
     return true;
 }

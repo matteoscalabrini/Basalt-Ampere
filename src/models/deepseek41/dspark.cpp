@@ -316,6 +316,12 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
     ++d.blocks;
     d.ms_body += body;
     d.ms_head += all - body;
+    static const bool ds_prof = (std::getenv("BASALT_DS41_TIMING") && std::getenv("BASALT_DS41_TIMING")[0] == '1');
+    if (ds_prof && d.blocks % 100 == 0) {
+        basalt::log::info("basalt ds41-prof", "drafter: %lld blocks, %.2f ms each (stages %.2f, head %.2f)",
+                          (long long) d.blocks, (d.ms_body + d.ms_head) / (double) d.blocks,
+                          d.ms_body / (double) d.blocks, d.ms_head / (double) d.blocks);
+    }
     out.n = d.n_out;
     out.drawn = d.block_drawn;
     out.pos = d.block_pos;
