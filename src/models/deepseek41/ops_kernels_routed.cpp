@@ -1,6 +1,7 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 #include "models/deepseek41/ds41_timing.hpp"
+#include "basalt/platform/numa.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -57,8 +58,27 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (n_peers > 0) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+        const bool can_win =
+            il == 0 && split_peers && all_p2p_signal && !per_expert && !layer_is_exl3(el) &&
+            !tier_->has_peer_moves() && platform::decode_bus_mode() == platform::DecodeBusMode::CpuOnly &&
+            g_.n_layers > 1 && [&] {
+                for (int l = 1; l < g_.n_layers; ++l) {
+                    const ExpertLayer& o = m_.pack().experts[(size_t) l];
+                    if (o.has_per_expert() || o.gu_type != el.gu_type || o.d_type != el.d_type ||
+                        g_.clamp_exp[(size_t) l] != g_.clamp_exp[0]) return false;
+                }
+                return true;
+            }();
         for (int c = 0; c < n_peers; ++c) {
-            if (!active_peers[c]->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err, all_p2p_signal)) return false;
+            if (il > 0 && active_peers[c]->window_armed()) {
+                active_peers[c]->arm_window_next();
+            } else if (can_win) {
+                if (!active_peers[c]->arm_window(limited, h_x_, T, K, core::policy::peer_groups(T), g_.n_layers, err))
+                    return false;
+            } else {
+                if (!active_peers[c]->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err, all_p2p_signal))
+                    return false;
+            }
             armed.push(active_peers[c]);
         }
     }
@@ -505,8 +525,27 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (n_peers > 0) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+        const bool can_win =
+            il == 0 && split_peers && all_p2p_signal && !per_expert && !layer_is_exl3(el) &&
+            !tier_->has_peer_moves() && platform::decode_bus_mode() == platform::DecodeBusMode::CpuOnly &&
+            g_.n_layers > 1 && [&] {
+                for (int l = 1; l < g_.n_layers; ++l) {
+                    const ExpertLayer& o = m_.pack().experts[(size_t) l];
+                    if (o.has_per_expert() || o.gu_type != el.gu_type || o.d_type != el.d_type ||
+                        g_.clamp_exp[(size_t) l] != g_.clamp_exp[0]) return false;
+                }
+                return true;
+            }();
         for (int c = 0; c < n_peers; ++c) {
-            if (!active_peers[c]->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err, all_p2p_signal)) return false;
+            if (il > 0 && active_peers[c]->window_armed()) {
+                active_peers[c]->arm_window_next();
+            } else if (can_win) {
+                if (!active_peers[c]->arm_window(limited, h_x_, 1, K, core::policy::peer_groups(1), g_.n_layers, err))
+                    return false;
+            } else {
+                if (!active_peers[c]->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err, all_p2p_signal))
+                    return false;
+            }
             armed.push(active_peers[c]);
         }
     }

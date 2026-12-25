@@ -268,11 +268,21 @@ void KernelOps::close_batch() {
 bool KernelOps::arm_tp_attn(int il, int T, std::string& err) {
     TpAttn* tp = m_.tp_attn();
     if (!tp || card_ != 0) return true;
+    if (il == 0 && tp->n_layers() == g_.n_layers) {
+        if (!tp->arm_window(T, q_, rope_[0], rope_[1], g_.compress_ratio, err)) return false;
+        sc_->tp_win_armed = (g_.n_layers > 1);
+        return true;
+    }
+    if (sc_->tp_win_armed) {
+        if (il + 1 >= g_.n_layers) sc_->tp_win_armed = false;
+        return true;
+    }
     const int kind = g_.compress_ratio[(size_t) il] ? 1 : 0;
     return tp->arm_peers(il, T, q_, rope_[kind], err);
 }
 
 void KernelOps::abort_tp_attn() {
+    if (sc_) sc_->tp_win_armed = false;
     if (TpAttn* tp = m_.tp_attn(); tp && card_ == 0) tp->abort_and_sync();
 }
 

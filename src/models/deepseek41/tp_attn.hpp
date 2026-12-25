@@ -127,6 +127,11 @@ public:
     /// Must NOT be called while GPU 0's stream is capturing; for graphed decode call right before cudaGraphLaunch.
     bool arm_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& rope, std::string& err);
 
+    /// Captures (once per R) and launches a single n_layers-deep persistent CUDA graph on each peer stream covering
+    /// layers 0..n_layers-1 back-to-back, replacing 40*n_peers host launches with n_peers launches per window.
+    bool arm_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, const RopeTable& rope1,
+                    const std::vector<int>& compress_ratio, std::string& err);
+
     /// Enqueues rank 0's q_b + RoPE + peer push/join on GPU 0's stream (100% CUDA-graph capturable).
     void enqueue_qb_rank0(int il, int R, const void* d_qr_q8, const int32_t* d_qpos, const RopeTable& rope,
                           float* d_q_dst_gpu0, void* stream) const;
@@ -225,6 +230,7 @@ private:
     std::array<float*, kMaxTp> peer_d_out_local_ = {};
     std::array<PeerCtrl*, kMaxTp> peer_d_ctrl_ = {};
     std::array<std::vector<PeerGraphEntry>, kMaxTp> peer_graphs_;
+    std::array<std::vector<PeerGraphEntry>, kMaxTp> peer_win_graphs_;
 
     // Mapped pinned abort flag visible to all GPUs
     uint32_t* h_abort_ = nullptr;

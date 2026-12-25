@@ -1210,15 +1210,14 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
             const int g_d = (int) f.n_embd / numa_G_;
             const bool sparse_down = sparse_down_opt && (f.relu2_cap > 0.f) && cpu_avx2_ok() &&
                                      mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
-            const int gu_ch = (n >= 2 && g_ff % 8 == 0 && (g_ff / 8) % 4 == 0) ? (g_ff / 8)
-                            : (g_ff % 16 == 0 && (g_ff / 16) % 2 == 0)         ? (g_ff / 16)
-                            : (n >= 2 && g_ff % 16 == 0)                       ? 16
-                            : (g_ff % 8 == 0)                                  ? 8
-                                                                               : 0;
-            const int d_ch  = (g_d % 8 == 0 && (g_d / 8) % 4 == 0) ? (g_d / 8)
-                            : (g_d % 16 == 0)                      ? 16
-                            : (g_d % 8 == 0)                       ? 8
-                                                                   : 0;
+            const int gu_ch = (g_ff % 12 == 0) ? 12
+                            : (g_ff % 16 == 0) ? 16
+                            : (g_ff % 8 == 0)  ? 8
+                                               : 0;
+            const int d_ch  = (g_d % 32 == 0)  ? 32
+                            : (g_d % 16 == 0)  ? 16
+                            : (g_d % 8 == 0)   ? 8
+                                               : 0;
             numa_host_assist_ = (!any_dirty && !sparse_down && numa_host_group_ >= 0 && gu_ch > 0 && d_ch > 0);
             if (numa_host_assist_) {
                 numa_h_gu_chunk_ = gu_ch;

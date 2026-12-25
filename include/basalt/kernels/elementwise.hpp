@@ -97,6 +97,9 @@ void wait_words_mask(const uint32_t* words, uint32_t value, uint32_t mask, void*
 /// Holds the stream until `*word == *d_seen + 1`, then advances `*d_seen` on device so repeated launches stay
 /// parameter-invariant and CUDA-graph capturable.
 void wait_next_word(const uint32_t* word, uint32_t* d_seen, void* stream);
+/// Same as wait_next_word with an optional abort word and configurable spin backoff (`pause_ns` nanoseconds)
+/// to reduce PCIe polling pressure when polling mapped host memory across multiple peer GPUs.
+void wait_next_word(const uint32_t* word, uint32_t* d_seen, const uint32_t* d_abort, int pause_ns, void* stream);
 /// Copies `q8_words` uint32 words from `src_q8` (e.g. primary card P2P ex_xq_) into `dst_q8` and `meta_words`
 /// uint32 words from `src_meta` (mapped host plan) into `dst_meta` in a single kernel launch.
 void copy_q8_and_meta(const void* src_q8, void* dst_q8, int q8_words, const void* src_meta, void* dst_meta,

@@ -234,10 +234,33 @@ __global__ void wait_next_word_kernel(const uint32_t* word, uint32_t* d_seen) {
     *d_seen = want;
 }
 
+__global__ void wait_next_word_abort_kernel(const uint32_t* word, uint32_t* d_seen, const uint32_t* abort, int pause_ns) {
+    const uint32_t want = *d_seen + 1u;
+    int until_abort = 16;
+    for (;;) {
+        if (abort && --until_abort == 0) {
+            if (doorbell_load_relaxed(abort)) return;
+            until_abort = 16;
+        }
+        if (doorbell_load_relaxed(word) == want) {
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+            *d_seen = want;
+            return;
+        }
+        __nanosleep(pause_ns);
+    }
+}
+
 void wait_next_word(const uint32_t* word, uint32_t* d_seen, void* stream) {
     if (word == nullptr || d_seen == nullptr) return;
     wait_next_word_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, d_seen);
     check_launch("wait_next_word");
+}
+
+void wait_next_word(const uint32_t* word, uint32_t* d_seen, const uint32_t* d_abort, int pause_ns, void* stream) {
+    if (word == nullptr || d_seen == nullptr) return;
+    wait_next_word_abort_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, d_seen, d_abort, pause_ns > 0 ? pause_ns : 100);
+    check_launch("wait_next_word_abort");
 }
 
 __global__ void copy_q8_and_meta_kernel(const uint4* __restrict__ src_q8_4, uint4* __restrict__ dst_q8_4,

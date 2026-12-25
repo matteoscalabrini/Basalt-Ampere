@@ -61,7 +61,8 @@ void PeerExperts::close() {
     if (device_ < 0) return;
     {
         std::string e;
-        raise(0, nullptr, nullptr, e);   // an armed share's wait ends
+        if (win_rem_ > 0) abort_window();
+        else raise(0, nullptr, nullptr, e);   // an armed share's wait ends
         On on(device_);
         if (stream_) cudaStreamSynchronize(stream_);
         if (refill_) cudaStreamSynchronize(refill_);
@@ -274,11 +275,13 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         return false;
     }
     d_scratch_bytes_ = scratch;
-    std::memset(go_, 0, 64);   // the word, and the empty plan a layout's first run reads
+    cc_major_ = 0;
+    (void) cudaDeviceGetAttribute(&cc_major_, cudaDevAttrComputeCapabilityMajor, device);
+    std::memset(go_, 0, 64);   // the word, abort flag (go_[1]), and the empty plan a layout's first run reads
     // Preload wait_next_word once before any CUDA graph capture so lazy module load never runs inside capture.
     go_[0] = 1u;
     std::atomic_thread_fence(std::memory_order_release);
-    basalt::kernels::wait_next_word(go_map_, d_go_seen_, stream_);
+    basalt::kernels::wait_next_word(go_map_, d_go_seen_, go_map_ + 1, 400, stream_);
     if (!ck(cudaStreamSynchronize(stream_), "preload wait_next_word", err) ||
         !ck(cudaMemset(d_go_seen_, 0, 64), "reset plan seen", err)) {
         close();
@@ -438,6 +441,7 @@ bool PeerExperts::read_until(int64_t m, std::string& err) {
 }
 
 bool PeerExperts::prepare_for_copy_pump(std::string& err) {
+    if (win_rem_ > 0) abort_window();
     if (armed_) { err = "peer experts: previous share is still armed before copy pump"; return false; }
     if (queued_ && !idle(err)) return false;
     launched_rows_ = 0;

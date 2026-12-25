@@ -701,7 +701,27 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
                 block_unit[c] += u;
                 all_unit += u;
             }
-        const std::vector<int> per = core::policy::split_counts(p.homes, block_unit, all_unit);
+        std::vector<int> per = core::policy::split_counts(p.homes, block_unit, all_unit);
+        // When peer cards have asymmetric free VRAM (e.g. a peer outside TP attention has ~1.1 GiB more room),
+        // let each card claim its own exact per-layer slot count above its reserve up to n_expert_ total.
+        uint64_t prefill_keep = 0;
+        if (s_.peer_prefill_reserve_bytes > 0 && !peers_.empty()) {
+            uint64_t min_room = peers_[0]->room();
+            for (size_t c = 1; c < peers_.size(); ++c) min_room = std::min(min_room, peers_[c]->room());
+            prefill_keep = peer_prefill_keep(min_room);
+        }
+        int sum_per = 0;
+        for (int k : per) sum_per += k;
+        for (size_t c = 0; c < per.size() && all_unit > 0 && sum_per < n_expert_; ++c) {
+            const uint64_t rsv = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep;
+            const uint64_t rm = peer_room(c + 1);
+            const int fit = rm > rsv ? (int) ((rm - rsv) / all_unit) : 0;
+            if (fit > per[c]) {
+                const int add = std::min(fit - per[c], n_expert_ - sum_per);
+                per[c] += add;
+                sum_per += add;
+            }
+        }
         bool every = true;
         for (int k : per) every = every && k > 0;
         if (every) split_ = core::policy::split_homes(per);

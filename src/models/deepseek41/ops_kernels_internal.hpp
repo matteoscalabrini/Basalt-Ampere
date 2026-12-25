@@ -82,7 +82,10 @@ struct PeerArms {
     ~PeerArms() {
         std::string e;
         for (int i = 0; i < count; ++i)
-            if (peers[i]) peers[i]->raise(0, nullptr, nullptr, e);
+            if (peers[i] && peers[i]->armed()) {
+                if (peers[i]->window_armed()) peers[i]->abort_window();
+                else peers[i]->raise(0, nullptr, nullptr, e);
+            }
     }
 };
 
@@ -133,6 +136,7 @@ struct CardScratch {
     uint32_t join_seq = 0;                           // the value h_join was last armed with
     uint32_t peer_join_seq = 0;                      // the value d_peer_join words were last armed with
     int pending_pump = 0;                            // deferred promotion pieces to pump during next layer's head_g_
+    bool tp_win_armed = false;                       // true while TpAttn's 40-layer peer window graph is active
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     ~CardScratch() {
@@ -228,9 +232,11 @@ public:
         if (tier_) tier_->begin_token(n_tokens);
     }
     void end_window() override {
+        if (sc_) sc_->tp_win_armed = false;
         if (tier_) {
             for (const auto& p : tier_->peers()) {
                 if (p) {
+                    if (p->window_armed()) p->abort_window();
                     std::string e;
                     (void) p->finish(nullptr, e);
                 }

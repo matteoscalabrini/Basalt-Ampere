@@ -167,7 +167,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     if (tp) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(ms, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
-            if (!tp->arm_peers(il, R, q_, rope_[kind], err)) return false;
+            if (!arm_tp_attn(il, R, err)) return false;
         }
         tp->enqueue_qb_rank0(il, R, xq2_, qpos, rope_[kind], q_, stream);
     } else {

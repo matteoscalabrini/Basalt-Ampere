@@ -111,6 +111,13 @@ public:
     bool p2p_pushed_q8() const { return p2p_pushed_q8_; }
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err, bool overlap_stream = false);
+    /// Arms a single n_layers-deep persistent CUDA graph on the peer stream for a whole decode window (layers 0..n_layers-1),
+    /// eliminating per-layer host cudaSetDevice + cudaGraphLaunch overhead. Subsequent layers in the window call arm_window_next().
+    bool arm_window(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
+                    int n_layers, std::string& err);
+    bool arm_window_next();
+    bool window_armed() const { return win_rem_ > 0; }
+    void abort_window();
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
@@ -307,12 +314,15 @@ private:
     struct ArmGraphEntry {
         int gu_type = 0, up_type = 0, d_type = 0;
         int64_t n_tok = 0, k = 0, eff_groups = 0;
+        int n_layers = 1;
         float swiglu_limit = 0.f, gate_softcap = 0.f, up_softcap = 0.f, relu2_cap = 0.f;
         bool gelu = false, use_p2p_xq = false, use_p2p_push = false, use_p2p_out = false, use_p2p_sig = false;
         const void* x_src = nullptr;
         cudaGraphExec_t exec = nullptr;
     };
     std::vector<ArmGraphEntry> arm_graphs_;
+    int cc_major_ = 0;
+    int win_rem_ = 0;
     void clear_arm_graphs();
     bool lead_fm_ = false;                            ///< the main card quantizes the activations with native_quantize_q8_1
     bool armed_ = false;                              ///< a share waits for its plan

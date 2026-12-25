@@ -911,9 +911,9 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         b.free_bytes = free_b;
         b.free_floor = t ? t->free_floor() : ((uint64_t) tiers_.vram_reserve_mib << 20);
         // On multi-GPU peer tiers, GPU 0 slots are lendable to elastic KV/prefill growth; keep full module room plus
-        // 512 MiB of KV headroom beside free_floor while placing the 206 MiB proxy into already-unused post-tier VRAM.
+        // 384 MiB of KV headroom beside free_floor while placing the 197 MiB proxy into already-unused post-tier VRAM.
         if (peer_tier && !b.all_experts_on_gpu && !b.explicit_tier_cap) {
-            b.headroom_bytes = tr.modules + (512ull << 20);
+            b.headroom_bytes = tr.modules + (384ull << 20);
         } else {
             b.headroom_bytes = tr.copies > kv_credit ? tr.copies - kv_credit : 0;
         }
