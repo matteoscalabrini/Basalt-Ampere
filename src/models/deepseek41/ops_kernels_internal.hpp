@@ -266,7 +266,7 @@ public:
     bool graph_capable() const override { return true; }
     bool prepare_tp_attn(int il, int T, bool& use_win_out, std::string& err, bool force_single = false);
     bool launch_tp_attn(int il, int T, bool use_win, std::string& err);
-    bool arm_tp_attn(int il, int T, std::string& err) override;
+    bool arm_tp_attn(int il, int T, std::string& err, bool force_single = false) override;
     void abort_tp_attn() override;
     bool ensure_positions(int64_t positions, std::string& err) override;
     bool kv_pool_short() const override { return pool_short_; }

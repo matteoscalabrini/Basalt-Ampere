@@ -248,7 +248,17 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
         }
         if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
     }
-    if (!ops_->arm_tp_attn(il, T, err_)) return false;
+    bool force_single = false;
+    if (il == 0) {
+        const size_t base = lossy + (size_t) graph_row(T) * g_.n_layers * 2;
+        for (int l = 1; l < g_.n_layers; ++l) {
+            if (!head_g_[base + (size_t) l * 2 + 1]) {
+                force_single = true;
+                break;
+            }
+        }
+    }
+    if (!ops_->arm_tp_attn(il, T, err_, force_single)) return false;
     const cudaError_t e = core::window_sync::timed_graph_launch(exec, stream_);
     if (e != cudaSuccess) {
         ops_->abort_tp_attn();

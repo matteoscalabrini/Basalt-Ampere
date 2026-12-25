@@ -233,7 +233,9 @@ bool Runtime::batch_round() {
         ~RoundOut() { rt.round_end_ = Clock::now(); }   // the round ends on the way out, at any return point
     } const round_out{*this};
     const auto failed = [&](const std::string& m) {
+        basalt::log::error("basalt serve", "%s", m.c_str());
         std::printf("ERR %s\n", m.c_str());
+        std::fflush(stdout);
         return false;
     };
     const auto use_draft_cost = [&](const basalt::model::ModelSession& s, int slots) {
@@ -540,8 +542,7 @@ bool Runtime::batch_round() {
         }
         // the model's work between rounds (an adaptive tier follows what the slots route), as before a batch round's windows
         if (const basalt::model::Result r = slot_session(act[0]).round_begin((int) act.size()); !r.ok()) {
-            std::printf("ERR %s\n", r.message.c_str());
-            return false;
+            return failed(r.message);
         }
         for (const int b : act) {
             SlotWin w;   // each slot's own record: a window's marks (its emit, its reading) are not the next slot's
@@ -575,8 +576,7 @@ bool Runtime::batch_round() {
     }
     const int n_act = (int) act.size();
     if (const basalt::model::Result r = slot_session(act[0]).round_begin(n_act); !r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
-        return false;
+        return failed(r.message);
     }
     const Clock::time_point round0 = Clock::now();
     // `cap`: the drafts' rows (round_rows, past batch_cap when the round runs several full windows), or one row a slot when

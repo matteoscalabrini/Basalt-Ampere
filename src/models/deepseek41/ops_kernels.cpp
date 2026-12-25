@@ -331,9 +331,9 @@ bool KernelOps::launch_tp_attn(int il, int T, bool use_win, std::string& err) {
     return tp->launch_peers(il, T, err);
 }
 
-bool KernelOps::arm_tp_attn(int il, int T, std::string& err) {
+bool KernelOps::arm_tp_attn(int il, int T, std::string& err, bool force_single) {
     bool use_win = false;
-    return prepare_tp_attn(il, T, use_win, err) && launch_tp_attn(il, T, use_win, err);
+    return prepare_tp_attn(il, T, use_win, err, force_single) && launch_tp_attn(il, T, use_win, err);
 }
 
 void KernelOps::abort_tp_attn() {

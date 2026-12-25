@@ -155,8 +155,8 @@ public:
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
     /// Arms peer GPUs for graphed tensor-parallel attention right before launching the layer's head graph.
-    virtual bool arm_tp_attn(int layer, int n_tokens, std::string& err) {
-        (void) layer; (void) n_tokens; (void) err;
+    virtual bool arm_tp_attn(int layer, int n_tokens, std::string& err, bool force_single = false) {
+        (void) layer; (void) n_tokens; (void) err; (void) force_single;
         return true;
     }
     /// Signals abort and resynchronizes tensor-parallel attention peer streams after a launch error.

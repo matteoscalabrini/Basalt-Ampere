@@ -120,7 +120,9 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
     basalt::model::ModelSession* s = &slot_session(b);
     const Clock::time_point kept0 = Clock::now();
     if (const basalt::model::Result r = s->decode_kept(&s, &w.kept, 1); !r.ok()) {
+        basalt::log::error("basalt serve", "%s", r.message.c_str());
         std::printf("ERR %s\n", r.message.c_str());
+        std::fflush(stdout);
         return false;
     }
     gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - kept0).count();
@@ -129,7 +131,9 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
         const basalt::model::Result r = s->draft_begin(bs[(size_t) b].x, bs[(size_t) b].p, w.want);
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
+            basalt::log::error("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
+            std::fflush(stdout);
             return false;
         }
         w.drafting = r.ok();
@@ -159,7 +163,9 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     std::vector<float> lp_rows;   // a logprobs slot's kept rows (row_logprobs)
     bool grammar_dead = false;    // the grammar allowed no token: the slot ends as an error after this window
     const auto failed = [&](const std::string& m) {
+        basalt::log::error("basalt serve", "%s", m.c_str());
         std::printf("ERR %s\n", m.c_str());
+        std::fflush(stdout);
         return false;
     };
     BSlot& sl = bs[(size_t) b];
@@ -350,7 +356,9 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
         if (sl.p == sl.pend_check) {
             if (!slot_turn_checkpoint(b)) {
+                basalt::log::error("basalt serve", "saving a conversation checkpoint failed: %s", err.c_str());
                 std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                std::fflush(stdout);
                 return false;
             }
             // The reply header can advance the same state on a different stream. Let the snapshot land first.
@@ -410,7 +418,9 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
         const Clock::time_point draft0 = Clock::now();
         if (const basalt::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
+            basalt::log::error("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
+            std::fflush(stdout);
             return false;
         }
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
