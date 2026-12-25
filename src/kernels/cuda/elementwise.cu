@@ -273,6 +273,52 @@ void copy_q8_and_meta(const void* src_q8, void* dst_q8, int q8_words, const void
     check_launch("copy_q8_and_meta");
 }
 
+struct P2pPushDst4 {
+    uint4* p[8];
+};
+struct P2pPushDst1 {
+    uint32_t* p[8];
+};
+
+__global__ void push_words_p2p_vec4_kernel(const uint4* __restrict__ src, P2pPushDst4 dst, int n_dst, int n_vecs) {
+    const int i = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_vecs) return;
+    const uint4 v = src[i];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        if (c < n_dst) dst.p[c][i] = v;
+    }
+}
+
+__global__ void push_words_p2p_u32_kernel(const uint32_t* __restrict__ src, P2pPushDst1 dst, int n_dst, int n_words) {
+    const int i = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_words) return;
+    const uint32_t v = src[i];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        if (c < n_dst) dst.p[c][i] = v;
+    }
+}
+
+void push_words_p2p(const void* src, void* const* dsts, int n_dst, int n_words, void* stream) {
+    if (src == nullptr || dsts == nullptr || n_dst <= 0 || n_dst > 8 || n_words <= 0) return;
+    bool vec4 = (n_words & 3) == 0 && ((uintptr_t) src & 15) == 0;
+    for (int c = 0; vec4 && c < n_dst; ++c) vec4 = dsts[c] != nullptr && ((uintptr_t) dsts[c] & 15) == 0;
+    if (vec4) {
+        P2pPushDst4 d{};
+        for (int c = 0; c < n_dst; ++c) d.p[c] = (uint4*) dsts[c];
+        const int n_vecs = n_words >> 2;
+        push_words_p2p_vec4_kernel<<<(unsigned) ((n_vecs + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const uint4*) src, d, n_dst, n_vecs);
+    } else {
+        P2pPushDst1 d{};
+        for (int c = 0; c < n_dst; ++c) d.p[c] = (uint32_t*) dsts[c];
+        push_words_p2p_u32_kernel<<<(unsigned) ((n_words + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const uint32_t*) src, d, n_dst, n_words);
+    }
+    check_launch("push_words_p2p");
+}
+
 __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
     while (*flag < value) spin_pause();
     __threadfence_system();

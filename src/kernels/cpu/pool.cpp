@@ -609,9 +609,10 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
         return e && e[0] == '1';
     }();
     auto run_gu = [&](const ExpertJobMulti& j, float* const* ff_off, int r0, int r1) {
+        const bool use_fast = !mxfp4_exact && j.nt >= 2;
         if (gateless) {
-            if (mxfp4_exact) mxfp4_256_down_rows(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, r0, r1);
-            else mxfp4_256_down_rows_fast(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, r0, r1);
+            if (use_fast) mxfp4_256_down_rows_fast(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, r0, r1);
+            else mxfp4_256_down_rows(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, r0, r1);
             const float cap = f.relu2_cap;
             const bool fin = std::isfinite(cap);
             for (int t = 0; t < j.nt; ++t) {
@@ -623,13 +624,14 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
                 }
             }
         } else {
-            if (mxfp4_exact) mxfp4_256_gu_rows(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, r0, r1);
-            else mxfp4_256_gu_rows_fast(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, r0, r1);
+            if (use_fast) mxfp4_256_gu_rows_fast(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, r0, r1);
+            else mxfp4_256_gu_rows(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, r0, r1);
         }
     };
     auto run_down = [&](const ExpertJobMulti& j, const void* const* hqp, float* const* out_off, int r0, int r1) {
-        if (mxfp4_exact) mxfp4_256_down_rows(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, hqp, j.nt, out_off, r0, r1);
-        else mxfp4_256_down_rows_fast(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, hqp, j.nt, out_off, r0, r1);
+        const bool use_fast = !mxfp4_exact && j.nt >= 2;
+        if (use_fast) mxfp4_256_down_rows_fast(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, hqp, j.nt, out_off, r0, r1);
+        else mxfp4_256_down_rows(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, hqp, j.nt, out_off, r0, r1);
     };
 
     if (numa_host_assist_ && g == numa_host_group_) {
@@ -1208,8 +1210,15 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
             const int g_d = (int) f.n_embd / numa_G_;
             const bool sparse_down = sparse_down_opt && (f.relu2_cap > 0.f) && cpu_avx2_ok() &&
                                      mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
-            const int gu_ch = (n >= 2 && g_ff % 16 == 0) ? 16 : (g_ff % 8 == 0) ? 8 : (g_ff % 12 == 0) ? 12 : 0;
-            const int d_ch = (g_d % 16 == 0) ? 16 : (g_d % 8 == 0) ? 8 : 0;
+            const int gu_ch = (n >= 2 && g_ff % 8 == 0 && (g_ff / 8) % 4 == 0) ? (g_ff / 8)
+                            : (g_ff % 16 == 0 && (g_ff / 16) % 2 == 0)         ? (g_ff / 16)
+                            : (n >= 2 && g_ff % 16 == 0)                       ? 16
+                            : (g_ff % 8 == 0)                                  ? 8
+                                                                               : 0;
+            const int d_ch  = (g_d % 8 == 0 && (g_d / 8) % 4 == 0) ? (g_d / 8)
+                            : (g_d % 16 == 0)                      ? 16
+                            : (g_d % 8 == 0)                       ? 8
+                                                                   : 0;
             numa_host_assist_ = (!any_dirty && !sparse_down && numa_host_group_ >= 0 && gu_ch > 0 && d_ch > 0);
             if (numa_host_assist_) {
                 numa_h_gu_chunk_ = gu_ch;

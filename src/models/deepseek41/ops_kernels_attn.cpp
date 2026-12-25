@@ -135,6 +135,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ia.format = fmt_;
         ia.n_embd = kAttnEmbd;
         ia.n_comp = ctx_ / ratio + 1;   // the buffers' row capacity; only the visible rows are scored
+        ia.max_tokens = m_.max_spec_window();
         ia.w_q = (const uint16_t*) iqb->ptr;
         ia.w_proj = (const uint16_t*) ipj->ptr;
         ia.rope_freq = freq_[1];
@@ -212,7 +213,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                 ba.row_local[row0[i] + t] = (uint8_t) t;
             }
         }
-        sparse_mqa_batch(ba, kMaxT, mws_, stream);
+        sparse_mqa_batch(ba, m_.max_spec_window(), mws_, stream);
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
@@ -298,6 +299,8 @@ bool KernelOps::ensure_tier(std::string& err) {
     DsModel::SharedTier& shared = m_.shared_tier(card_);
     if (shared.tier) {   // another session opened this card's tier: the sessions run one at a time over the same rows
         tier_ = shared.tier;
+        n_peer_q8_dst_ = sc_->n_peer_q8_dst;
+        for (int i = 0; i < n_peer_q8_dst_; ++i) peer_q8_dst_[i] = sc_->peer_q8_dst[i];
         return true;
     }
     core::PeerExperts::set_capacity((int64_t) routed);   // a batch window's entries on a second card
@@ -311,18 +314,26 @@ bool KernelOps::ensure_tier(std::string& err) {
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
     const auto& peers = t->peers();
+    sc_->n_peer_q8_dst = 0;
     for (size_t c = 0; c < peers.size(); ++c) {
         const auto& peer = peers[c];
         if (!peer) continue;
         uint32_t* join_word = (d_peer_join_ && c < PeerArms::kMax) ? (d_peer_join_ + c) : nullptr;
         const bool p2p_out = peer->enable_p2p_output(dev_, ex_rows_, join_word);
-        const bool p2p_in = ex_xq_ ? peer->enable_p2p_input(dev_, h_x_, ex_xq_) : false;
-        if (p2p_out || p2p_in) {
-            basalt::log::info("basalt deepseek41", "peer GPU %d: P2P direct scatter=%s doorbell=%s q8_in=%s",
+        bool p2p_push = false;
+        if (p2p_out && join_word && ex_xq_ && sc_->n_peer_q8_dst < PeerArms::kMax &&
+            peer->enable_p2p_push_q8(dev_, h_x_)) {
+            sc_->peer_q8_dst[sc_->n_peer_q8_dst++] = peer->d_q8();
+            p2p_push = true;
+        }
+        if (p2p_out || p2p_push) {
+            basalt::log::info("basalt deepseek41", "peer GPU %d: P2P direct scatter=%s doorbell=%s q8_push=%s",
                               peer->device(), p2p_out ? "on" : "off", (p2p_out && join_word) ? "on" : "off",
-                              p2p_in ? "on" : "off");
+                              p2p_push ? "on" : "off");
         }
     }
+    n_peer_q8_dst_ = sc_->n_peer_q8_dst;
+    for (int i = 0; i < n_peer_q8_dst_; ++i) peer_q8_dst_[i] = sc_->peer_q8_dst[i];
     tier_ = t;
     shared.tier = std::move(t);
     return true;
@@ -331,7 +342,13 @@ bool KernelOps::ensure_tier(std::string& err) {
 // Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
 void KernelOps::stage_rows(int T, const float* x, void* stream) {
     copy_rows(x, d_x_host_, T * g_.n_embd, stream);
-    if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
+    if (ex_xq_) {
+        kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
+        if (n_peer_q8_dst_ > 0) {
+            const int q8_words = T * ((g_.n_embd / 32) * 9);
+            kernels::push_words_p2p(ex_xq_, peer_q8_dst_, n_peer_q8_dst_, q8_words, stream);
+        }
+    }
     if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);
 }
 

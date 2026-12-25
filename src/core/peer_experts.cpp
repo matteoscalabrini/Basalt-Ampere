@@ -116,6 +116,7 @@ void PeerExperts::close() {
     p2p_device_ = -1;
     p2p_xq_host_ = nullptr;
     p2p_xq_ = nullptr;
+    p2p_pushed_q8_ = false;
     meta_map_ = nullptr;
     x_host_ = nullptr;
     x_map_ = nullptr;
@@ -334,6 +335,24 @@ bool PeerExperts::enable_p2p_input(int src_device, const float* expected_host_x,
     }
     p2p_xq_host_ = expected_host_x;
     p2p_xq_ = src_xq;
+    p2p_pushed_q8_ = false;
+    return true;
+}
+
+bool PeerExperts::enable_p2p_push_q8(int src_device, const float* expected_host_x) {
+    const char* env = std::getenv("BASALT_PEER_P2P_XQ");
+    if (env && env[0] == '0') return false;
+    if (device_ < 0 || src_device < 0 || src_device == device_ || expected_host_x == nullptr ||
+        go_map_ == nullptr || d_q8_ == nullptr || n_embd_ <= 0 || (n_embd_ % 32) != 0 || armed_ || !p2p_signal())
+        return false;
+    if (!can_access_peer(src_device, device_)) return false;
+    On on(device_);
+    std::string e;
+    if (queued_ && !idle(e)) return false;
+    clear_arm_graphs();
+    p2p_xq_host_ = expected_host_x;
+    p2p_xq_ = nullptr;
+    p2p_pushed_q8_ = true;
     return true;
 }
 

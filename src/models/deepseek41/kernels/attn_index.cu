@@ -214,15 +214,16 @@ size_t sel_bytes(int max_rows) {
 }
 // one token's state region in a window's run of them
 size_t sel_stride(int max_rows) { return (sel_bytes(max_rows) + 255) / 256 * 256; }
-IdxWs carve(void* base, int max_comp) {
+IdxWs carve(void* base, int max_comp, int max_tokens) {
+    const int mt = max_tokens > 0 && max_tokens <= kMaxT ? max_tokens : kMaxT;
     IdxWs w;
     float* p = static_cast<float*>(base);
-    w.iq = p;      p += (size_t) kMaxT * kIdxHeads * kIdxDim;
-    w.iw = p;      p += (size_t) kMaxT * kIdxHeads;
-    w.scores = p;  p += (size_t) kMaxT * max_comp;
-    w.bscore = p;  p += (size_t) kMaxT * max_comp;
+    w.iq = p;      p += (size_t) mt * kIdxHeads * kIdxDim;
+    w.iw = p;      p += (size_t) mt * kIdxHeads;
+    w.scores = p;  p += (size_t) mt * max_comp;
+    w.bscore = p;  p += (size_t) mt * max_comp;
     w.sel = reinterpret_cast<SelState*>(p);
-    w.blk_ok = reinterpret_cast<uint8_t*>(p) + (size_t) kMaxT * sel_stride(max_comp);
+    w.blk_ok = reinterpret_cast<uint8_t*>(p) + (size_t) mt * sel_stride(max_comp);
     return w;
 }
 
@@ -243,9 +244,10 @@ void select_top(const float* scores, int n, int K, int32_t* out, int out_ld, int
 }
 }  // namespace
 
-size_t indexer_workspace_bytes(int max_comp) {
-    return (size_t) kMaxT * (kIdxHeads * kIdxDim + kIdxHeads) * sizeof(float) +
-           (size_t) kMaxT * max_comp * (2 * sizeof(float) + 1) + (size_t) kMaxT * sel_stride(max_comp) + 256;
+size_t indexer_workspace_bytes(int max_comp, int max_tokens) {
+    const int mt = max_tokens > 0 && max_tokens <= kMaxT ? max_tokens : kMaxT;
+    return (size_t) mt * (kIdxHeads * kIdxDim + kIdxHeads) * sizeof(float) +
+           (size_t) mt * max_comp * (2 * sizeof(float) + 1) + (size_t) mt * sel_stride(max_comp) + 256;
 }
 
 void top_rows(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n, const int32_t* pos, int ratio,
@@ -258,8 +260,9 @@ void top_rows(const float* scores, int n, int K, int32_t* out, int out_ld, int32
 size_t top_rows_workspace_bytes(int max_rows) { return sel_bytes(max_rows); }
 
 void indexer_weights(const IndexerArgs& a, const float* x, int n_tokens, void* workspace, void* stream) {
-    if (n_tokens < 1 || n_tokens > kMaxT || a.n_comp < 1) throw std::invalid_argument("indexer_weights: bad args");
-    gemv_bf16(a.w_proj, x, n_tokens, a.n_embd, kIdxHeads, carve(workspace, a.n_comp).iw, stream);
+    const int mt = a.max_tokens > 0 && a.max_tokens <= kMaxT ? a.max_tokens : kMaxT;
+    if (n_tokens < 1 || n_tokens > mt || a.n_comp < 1) throw std::invalid_argument("indexer_weights: bad args");
+    gemv_bf16(a.w_proj, x, n_tokens, a.n_embd, kIdxHeads, carve(workspace, a.n_comp, mt).iw, stream);
 }
 
 void indexer_select(const IndexerArgs& a, const float* qr, const float* x, const int32_t* pos, int n_tokens,
@@ -269,9 +272,10 @@ void indexer_select(const IndexerArgs& a, const float* qr, const float* x, const
 }
 
 void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int n_tokens, void* workspace, void* stream) {
-    if (n_tokens < 1 || n_tokens > kMaxT || a.n_comp < 1) throw std::invalid_argument("indexer_rank: bad args");
+    const int mt = a.max_tokens > 0 && a.max_tokens <= kMaxT ? a.max_tokens : kMaxT;
+    if (n_tokens < 1 || n_tokens > mt || a.n_comp < 1) throw std::invalid_argument("indexer_rank: bad args");
     cudaStream_t s = as_stream(stream);
-    const IdxWs w = carve(workspace, a.n_comp);
+    const IdxWs w = carve(workspace, a.n_comp, mt);
     gemv_bf16(a.w_q, qr, n_tokens, 1280, kIdxHeads * kIdxDim, w.iq, stream);
     idx_rope_round_kernel<<<dim3(n_tokens, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, a.format == CacheFormat::Fp8);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;

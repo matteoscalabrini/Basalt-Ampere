@@ -145,8 +145,10 @@ public:
     std::weak_ptr<DsparkDrafter>& shared_drafter() const { return shared_drafter_; }
     /// The sessions that will hold a context each.
     int sessions() const { return tiers_.sessions > 0 ? tiers_.sessions : 1; }
+    /// Configured per-session verify window cap (clamped to 1..kMaxT; defaults to kMaxT when unspecified).
+    int max_spec_window() const { return tiers_.spec > 0 ? std::clamp(tiers_.spec, 1, kMaxT) : kMaxT; }
     /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kMaxRows.
-    int batch_rows() const { return deepseek41::window_rows(sessions()); }
+    int batch_rows() const { return model::batch_window_rows(sessions(), max_spec_window(), kMaxRows); }
     /// What the flags ask of the expert tiers.
     const model::LoadRequest& tiers() const { return tiers_; }
     void set_tiers(const model::LoadRequest& req) { tiers_ = req; }

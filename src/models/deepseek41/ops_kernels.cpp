@@ -78,7 +78,7 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     rope_[1] = rope_table_compressed(g_.comp_rope_base, g_.yarn_factor, g_.yarn_beta_fast, g_.yarn_beta_slow, g_.yarn_orig_ctx);
 
     const size_t max_rows = (size_t) ctx_ + 1;
-    if (!shared_scratch() || !shared_iws(indexer_workspace_bytes((int) max_rows))) return oom(err);
+    if (!shared_scratch() || !shared_iws(indexer_workspace_bytes((int) max_rows, m_.max_spec_window()))) return oom(err);
     if (cudaHostAlloc((void**) &h_pos_, (size_t) nl * kPosStride * 4, cudaHostAllocPortable) != cudaSuccess) return oom(err);
     return true;
 }
@@ -97,7 +97,7 @@ bool KernelOps::shared_scratch() {
             !c->alloc((void**) &c->q, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
             !c->alloc((void**) &c->attn, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
             !c->alloc((void**) &c->oa, attn_out_scratch_floats(R) * 4) ||
-            !c->alloc((void**) &c->mws, (sparse_mqa_workspace_floats(kMaxT, kTopK) + 64) * 4) ||
+            !c->alloc((void**) &c->mws, (sparse_mqa_workspace_floats(m_.max_spec_window(), kTopK) + 64) * 4) ||
             !c->alloc(&c->cws, compress_workspace_bytes()) || !c->alloc((void**) &c->ids, (size_t) R * kTopK * 4) ||
             !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) R * kMaxCandBlocks * 4) ||
             !c->alloc((void**) &c->cand_n, (size_t) R * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||

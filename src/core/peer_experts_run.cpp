@@ -282,22 +282,21 @@ bool PeerExperts::preload_kernels(std::string& err) {
 }
 
 bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
-                      std::string& err) {
+                      std::string& err, bool overlap_stream) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
-    if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
-    scratch_used_ = 0;
-    scratch_off_ = 0;
-    fetched_groups_ = fetched_rows_ = 0;
     const int64_t cap = n_tok * k;
     if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
-    On on(device_);
-    const cudaStream_t s = stream_;
-    if (x != x_host_) {
-        if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
-        x_host_ = x;
-    }
     const bool stq = is_exl3_family(L.gu_type) || (L.gu_type <= 0 && has_stq_layers_);
     if (stq) {
+        if (queued_ && !idle(err)) return false;
+        scratch_used_ = 0;
+        scratch_off_ = 0;
+        fetched_groups_ = fetched_rows_ = 0;
+        On on(device_);
+        if (x != x_host_) {
+            if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
+            x_host_ = x;
+        }
         if (L.gate_softcap > 0.f || L.up_softcap > 0.f || L.gelu) {
             err = "peer experts: STQ/EXL3 peer dispatch does not support GELU or SwiGLU softcaps";
             return false;
@@ -311,18 +310,54 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         queued_ = false;
         return true;
     }
+    On on(device_);
+    const cudaStream_t s = stream_;
+    if (x != x_host_) {
+        if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
+        x_host_ = x;
+    }
     armed_stq_ = false;
     const Meta dm(d_meta_, cap);
     const bool use_tile = tile_layer(L);
-    const bool use_p2p_xq = !use_tile && p2p_xq_ != nullptr && x == p2p_xq_host_;
+    const bool use_p2p_push = !use_tile && p2p_pushed_q8_ && x == p2p_xq_host_;
+    const bool use_p2p_xq = !use_tile && !use_p2p_push && p2p_xq_ != nullptr && x == p2p_xq_host_;
     const bool use_p2p_out = p2p_rows_ != nullptr;
     const bool use_p2p_sig = use_p2p_out && p2p_join_ != nullptr;
     float* dst_rows = use_p2p_out ? p2p_rows_ : rows_map_;
     const int64_t eff_groups = std::min(cap, std::max<int64_t>(1, std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_))));
     const int q8_words = (int) (n_tok * ((n_embd_ / 32) * 9));
+    static const bool use_graph = [] {
+        const char* env = std::getenv("BASALT_PEER_GRAPH");
+        return !env || env[0] != '0';
+    }();
+    const void* x_src = use_p2p_push ? (const void*) d_q8_ : use_p2p_xq ? p2p_xq_ : (const void*) x_map_;
+    const bool need_preload =
+        std::none_of(loaded_.begin(), loaded_.end(), [&](const kernels::NativeExpertLayout& o) { return same_kernels(o, L); });
+    cudaGraphExec_t exec = nullptr;
+    if (use_graph && !use_tile && d_go_seen_ != nullptr && !need_preload) {
+        for (const auto& e : arm_graphs_) {
+            if (e.gu_type == L.gu_type && e.up_type == L.up_type && e.d_type == L.d_type &&
+                e.n_tok == n_tok && e.k == k && e.eff_groups == eff_groups &&
+                e.swiglu_limit == L.swiglu_limit && e.gate_softcap == L.gate_softcap &&
+                e.up_softcap == L.up_softcap && e.relu2_cap == L.relu2_cap && e.gelu == L.gelu &&
+                e.use_p2p_xq == use_p2p_xq && e.use_p2p_push == use_p2p_push &&
+                e.use_p2p_out == use_p2p_out && e.use_p2p_sig == use_p2p_sig && e.x_src == x_src) {
+                exec = e.exec;
+                break;
+            }
+        }
+    }
+    // When P2P doorbells order every peer behind the primary stream (causal guarantee across await_ids) and a cached
+    // graph is ready with no fetched scratch slots in flight, enqueue the next layer's graph directly behind the
+    // previous share on the peer's FIFO stream without host-stalling on idle().
+    const bool skip_idle = overlap_stream && use_p2p_sig && exec != nullptr && scratch_used_ == 0;
+    if (!skip_idle && queued_ && !idle(err)) return false;
+    scratch_used_ = 0;
+    scratch_off_ = 0;
+    fetched_groups_ = fetched_rows_ = 0;
     // a lazy module load of a kernel queued behind the word would wait for the card, and the card for the word: a
     // layout's kernels first run once over an empty plan (mapped words left 0)
-    if (std::none_of(loaded_.begin(), loaded_.end(), [&](const kernels::NativeExpertLayout& o) { return same_kernels(o, L); })) {
+    if (need_preload) {
         const int32_t* none = (const int32_t*) (go_map_ + 8);
         if (use_tile) {
             basalt::kernels::PdlScope peer_plain(false);   // peer tile launches stay plain, like the grouped ones below
@@ -330,7 +365,9 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
             const basalt::kernels::moe::TilePlan w{dm.ptr, none, none, dm.dst, dm.tok, 1};
             basalt::kernels::moe::warm_layout(L, (int) n_expert_, w, (uint16_t*) d_q8_, (uint16_t*) d_scratch_, d_out_, s);
         } else {
-            if (use_p2p_xq) {
+            if (use_p2p_push) {
+                basalt::kernels::copy_q8_and_meta(nullptr, nullptr, 0, meta_map_, d_meta_, 4, s);
+            } else if (use_p2p_xq) {
                 basalt::kernels::copy_q8_and_meta(p2p_xq_, d_q8_, 4, meta_map_, d_meta_, 4, s);
             } else {
                 basalt::kernels::quantize_q8_1_rows_copy(x_map_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, s, lead_fm_);
@@ -353,7 +390,9 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
             basalt::kernels::moe::rows_xh(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, dm.base_words, s);
             tile_experts(L, (int) n_expert_, dm, (int) cap, d_q8_, d_scratch_, d_out_, s);
         } else {
-            if (use_p2p_xq) {
+            if (use_p2p_push) {
+                basalt::kernels::copy_q8_and_meta(nullptr, nullptr, 0, meta_map_, d_meta_, dm.base_words, s);
+            } else if (use_p2p_xq) {
                 basalt::kernels::copy_q8_and_meta(p2p_xq_, d_q8_, q8_words, meta_map_, d_meta_, dm.base_words, s);
             } else {
                 basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, dm.base_words, s, lead_fm_);
@@ -368,41 +407,22 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
             basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
         }
     };
-    static const bool use_graph = [] {
-        const char* env = std::getenv("BASALT_PEER_GRAPH");
-        return !env || env[0] != '0';
-    }();
-    const void* x_src = use_p2p_xq ? p2p_xq_ : (const void*) x_map_;
-    cudaGraphExec_t exec = nullptr;
-    if (use_graph && !use_tile && d_go_seen_ != nullptr) {
-        for (const auto& e : arm_graphs_) {
-            if (e.gu_type == L.gu_type && e.up_type == L.up_type && e.d_type == L.d_type &&
-                e.n_tok == n_tok && e.k == k && e.eff_groups == eff_groups &&
-                e.swiglu_limit == L.swiglu_limit && e.gate_softcap == L.gate_softcap &&
-                e.up_softcap == L.up_softcap && e.relu2_cap == L.relu2_cap && e.gelu == L.gelu &&
-                e.use_p2p_xq == use_p2p_xq && e.use_p2p_out == use_p2p_out && e.use_p2p_sig == use_p2p_sig &&
-                e.x_src == x_src) {
-                exec = e.exec;
-                break;
-            }
-        }
-        if (exec == nullptr) {
-            cudaGraph_t g = nullptr;
-            if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                emit_chain();
-                const cudaError_t ce = cudaStreamEndCapture(s, &g);
-                if (ce == cudaSuccess && g != nullptr && cudaGraphInstantiateWithFlags(&exec, g, 0) == cudaSuccess) {
-                    arm_graphs_.push_back({L.gu_type, L.up_type, L.d_type, n_tok, k, eff_groups,
-                                           L.swiglu_limit, L.gate_softcap, L.up_softcap, L.relu2_cap,
-                                           L.gelu, use_p2p_xq, use_p2p_out, use_p2p_sig, x_src, exec});
-                } else {
-                    (void) cudaGetLastError();
-                    exec = nullptr;
-                }
-                if (g) cudaGraphDestroy(g);
+    if (use_graph && !use_tile && d_go_seen_ != nullptr && exec == nullptr) {
+        cudaGraph_t g = nullptr;
+        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            emit_chain();
+            const cudaError_t ce = cudaStreamEndCapture(s, &g);
+            if (ce == cudaSuccess && g != nullptr && cudaGraphInstantiateWithFlags(&exec, g, 0) == cudaSuccess) {
+                arm_graphs_.push_back({L.gu_type, L.up_type, L.d_type, n_tok, k, eff_groups,
+                                       L.swiglu_limit, L.gate_softcap, L.up_softcap, L.relu2_cap,
+                                       L.gelu, use_p2p_xq, use_p2p_push, use_p2p_out, use_p2p_sig, x_src, exec});
             } else {
                 (void) cudaGetLastError();
+                exec = nullptr;
             }
+            if (g) cudaGraphDestroy(g);
+        } else {
+            (void) cudaGetLastError();
         }
     }
     if (exec != nullptr) {

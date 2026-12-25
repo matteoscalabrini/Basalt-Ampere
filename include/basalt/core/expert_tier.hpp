@@ -365,6 +365,8 @@ public:
     }
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
+    /// Whether any peer home-exchange copy is pending in the tier's move queue.
+    bool has_peer_moves() const { return !peer_moves_.empty(); }
     /// Index into `peers()` for `layer`, or -1 without peers.
     int peer_card_index(int layer) const {
         return (peers_.empty() || layer < 0 || layer >= (int) layer_card_.size()) ? -1 : layer_card_[(size_t) layer];

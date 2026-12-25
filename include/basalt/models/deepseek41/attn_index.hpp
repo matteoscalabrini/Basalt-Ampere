@@ -124,8 +124,8 @@ enum class IndexMode {
     Level2,     ///< score only the rows inside cand_ids' blocks, keep the top kTopK
 };
 
-/// Bytes of device workspace indexer_select() needs for up to max_comp compressed rows.
-size_t indexer_workspace_bytes(int max_comp);
+/// Bytes of device workspace indexer_select() needs for up to max_comp compressed rows and max_tokens tokens.
+size_t indexer_workspace_bytes(int max_comp, int max_tokens = kMaxT);
 
 struct IndexerArgs {
     IndexMode mode = IndexMode::Full;
@@ -133,6 +133,7 @@ struct IndexerArgs {
     int n_embd = 5120;
     int n_comp = 0;                     ///< row capacity of the buffers: >= max over the call's tokens of (pos+1)/ratio;
                                         ///< only the rows the last token can see are read or scored
+    int max_tokens = kMaxT;             ///< token stride the workspace was allocated for (indexer_workspace_bytes)
     int block_size = 8;                 ///< candidate block size (rows)
     int cand_blocks = kMaxCandBlocks;   ///< candidate blocks kept by Level1 (at most kMaxCandBlocks)
     const uint16_t* w_q = nullptr;      ///< bf16 [4096][1280]  (indexer.attn_q_b)

@@ -101,6 +101,9 @@ void wait_next_word(const uint32_t* word, uint32_t* d_seen, void* stream);
 /// uint32 words from `src_meta` (mapped host plan) into `dst_meta` in a single kernel launch.
 void copy_q8_and_meta(const void* src_q8, void* dst_q8, int q8_words, const void* src_meta, void* dst_meta,
                       int meta_words, void* stream);
+/// Broadcasts `n_words` uint32 words from `src` on the current device into up to 8 peer device buffers `dsts[0..n_dst)`
+/// using coalesced posted P2P writes (float4/uint4 when 16-byte aligned and a multiple of 4 words).
+void push_words_p2p(const void* src, void* const* dsts, int n_dst, int n_words, void* stream);
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);

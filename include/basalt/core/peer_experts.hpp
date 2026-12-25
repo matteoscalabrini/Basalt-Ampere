@@ -100,11 +100,17 @@ public:
     /// directly from `src_xq` on `src_device` whenever `arm()` is called with `x == expected_host_x`, skipping host
     /// FP32 transfer and redundant peer-side Q8_1 quantization.
     bool enable_p2p_input(int src_device, const float* expected_host_x, const void* src_xq);
+    /// open_plain: when peer access from `src_device` to this card is available, the primary card pushes Q8_1
+    /// activations directly into `d_q8()` via posted P2P writes (avoiding slow non-posted PCIe reads), so armed shares
+    /// with `x == expected_host_x` copy only the compact plan metadata before running grouped experts.
+    bool enable_p2p_push_q8(int src_device, const float* expected_host_x);
+    void* d_q8() const { return d_q8_; }
     bool p2p_output() const { return p2p_rows_ != nullptr; }
     bool p2p_signal() const { return p2p_rows_ != nullptr && p2p_join_ != nullptr; }
     bool p2p_input() const { return p2p_xq_ != nullptr; }
+    bool p2p_pushed_q8() const { return p2p_pushed_q8_; }
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
-             std::string& err);
+             std::string& err, bool overlap_stream = false);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
@@ -288,8 +294,9 @@ private:
     float* p2p_rows_ = nullptr;                       ///< optional direct P2P destination rows on the primary card
     uint32_t* p2p_join_ = nullptr;                    ///< optional direct P2P completion word on the primary card
     int p2p_device_ = -1;
-    const float* p2p_xq_host_ = nullptr;              ///< host activation pointer paired with `p2p_xq_`
+    const float* p2p_xq_host_ = nullptr;              ///< host activation pointer paired with `p2p_xq_` / `p2p_pushed_q8_`
     const void* p2p_xq_ = nullptr;                    ///< optional direct P2P pre-quantized Q8_1 activations on primary
+    bool p2p_pushed_q8_ = false;                      ///< true when primary pushes Q8_1 directly into `d_q8_` via P2P writes
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
     const float* x_map_ = nullptr;                    ///< addresses them
@@ -301,7 +308,7 @@ private:
         int gu_type = 0, up_type = 0, d_type = 0;
         int64_t n_tok = 0, k = 0, eff_groups = 0;
         float swiglu_limit = 0.f, gate_softcap = 0.f, up_softcap = 0.f, relu2_cap = 0.f;
-        bool gelu = false, use_p2p_xq = false, use_p2p_out = false, use_p2p_sig = false;
+        bool gelu = false, use_p2p_xq = false, use_p2p_push = false, use_p2p_out = false, use_p2p_sig = false;
         const void* x_src = nullptr;
         cudaGraphExec_t exec = nullptr;
     };
