@@ -249,6 +249,12 @@ bool KernelOps::ensure_staging(std::string& err) {
         }
         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
         *c.h_join = 0;
+        const size_t join_off = ((size_t) routed * g_.n_embd * 4 + 255) & ~(size_t) 255;
+        c.d_peer_join = (uint32_t*) ((uint8_t*) c.ex_rows + join_off);
+        if (cudaMemset(c.d_peer_join, 0, 64) != cudaSuccess) {
+            err = "deepseek41: cannot zero peer join words";
+            return false;
+        }
         c.experts = true;
     }
     ex_xq_ = sc_->ex_xq;
@@ -263,6 +269,7 @@ bool KernelOps::ensure_staging(std::string& err) {
     d_ids_host_ = sc_->d_ids_host;
     h_join_ = sc_->h_join;
     d_join_ = sc_->d_join;
+    d_peer_join_ = sc_->d_peer_join;
     DsModel::SharedTier& shared = m_.shared_tier(card_);
     if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) ||
         (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess)) {
@@ -303,6 +310,19 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
+    const auto& peers = t->peers();
+    for (size_t c = 0; c < peers.size(); ++c) {
+        const auto& peer = peers[c];
+        if (!peer) continue;
+        uint32_t* join_word = (d_peer_join_ && c < PeerArms::kMax) ? (d_peer_join_ + c) : nullptr;
+        const bool p2p_out = peer->enable_p2p_output(dev_, ex_rows_, join_word);
+        const bool p2p_in = ex_xq_ ? peer->enable_p2p_input(dev_, h_x_, ex_xq_) : false;
+        if (p2p_out || p2p_in) {
+            basalt::log::info("basalt deepseek41", "peer GPU %d: P2P direct scatter=%s doorbell=%s q8_in=%s",
+                              peer->device(), p2p_out ? "on" : "off", (p2p_out && join_word) ? "on" : "off",
+                              p2p_in ? "on" : "off");
+        }
+    }
     tier_ = t;
     shared.tier = std::move(t);
     return true;

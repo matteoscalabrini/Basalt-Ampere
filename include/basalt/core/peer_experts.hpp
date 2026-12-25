@@ -91,10 +91,22 @@ public:
     /// waited for (finish, close).
     /// Sets the target peer expert share used to size armed grouped-kernel grid width (0 keeps legacy `2 * T + 1`).
     void set_group_share(double share) { group_share_ = share; }
+    /// open_plain: when peer access from this card to `dst_device` is available, scatter expert outputs directly into
+    /// `dst_rows` on `dst_device` instead of mapped host rows, and (when `dst_join` is non-null) write the nonzero
+    /// `signal_val` passed to `raise()` into `dst_join` once all rows for the share have landed. Returns true if
+    /// direct P2P output was enabled; leaves the mapped host fallback active otherwise.
+    bool enable_p2p_output(int dst_device, float* dst_rows, uint32_t* dst_join = nullptr);
+    /// open_plain: when peer access from this card to `src_device` is available, read pre-quantized Q8_1 activations
+    /// directly from `src_xq` on `src_device` whenever `arm()` is called with `x == expected_host_x`, skipping host
+    /// FP32 transfer and redundant peer-side Q8_1 quantization.
+    bool enable_p2p_input(int src_device, const float* expected_host_x, const void* src_xq);
+    bool p2p_output() const { return p2p_rows_ != nullptr; }
+    bool p2p_signal() const { return p2p_rows_ != nullptr && p2p_join_ != nullptr; }
+    bool p2p_input() const { return p2p_xq_ != nullptr; }
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
-    bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err);
+    bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, uint32_t signal_val = 0);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
@@ -273,12 +285,28 @@ private:
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
+    float* p2p_rows_ = nullptr;                       ///< optional direct P2P destination rows on the primary card
+    uint32_t* p2p_join_ = nullptr;                    ///< optional direct P2P completion word on the primary card
+    int p2p_device_ = -1;
+    const float* p2p_xq_host_ = nullptr;              ///< host activation pointer paired with `p2p_xq_`
+    const void* p2p_xq_ = nullptr;                    ///< optional direct P2P pre-quantized Q8_1 activations on primary
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
     const float* x_map_ = nullptr;                    ///< addresses them
     uint32_t* go_ = nullptr;                          ///< open_plain: the word an armed share waits for (mapped)
     uint32_t* go_map_ = nullptr;                      ///< ... as this card addresses it
+    uint32_t* d_go_seen_ = nullptr;                   ///< device-side monotonic go_seq counter for graph-captured arm
     uint32_t go_seq_ = 0;                             ///< the value the last share was armed with
+    struct ArmGraphEntry {
+        int gu_type = 0, up_type = 0, d_type = 0;
+        int64_t n_tok = 0, k = 0, eff_groups = 0;
+        float swiglu_limit = 0.f, gate_softcap = 0.f, up_softcap = 0.f, relu2_cap = 0.f;
+        bool gelu = false, use_p2p_xq = false, use_p2p_out = false, use_p2p_sig = false;
+        const void* x_src = nullptr;
+        cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<ArmGraphEntry> arm_graphs_;
+    void clear_arm_graphs();
     bool lead_fm_ = false;                            ///< the main card quantizes the activations with native_quantize_q8_1
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
@@ -296,7 +324,7 @@ private:
         return layer >= 0 && (size_t) layer < stq_layer_.size() && stq_layer_[(size_t) layer] != 0;
     }
     bool ensure_stq_scratch(std::string& err);
-    bool launch_stq_v8(int64_t layer, void* h_meta, const void* meta_map, void* d_meta,
+    bool launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                        const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
                        float* out_override = nullptr);
     uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch buffer, flat-packed in 256B-aligned bytes

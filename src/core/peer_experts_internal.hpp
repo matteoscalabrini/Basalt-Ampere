@@ -19,24 +19,30 @@ extern int64_t g_cap;   // entries per layer: MAXT tokens x up to 16 routed expe
 
 size_t scratch_bytes(int64_t n_ff);
 
-constexpr int64_t kMetaMax = 1024;      // the most entries a tier can be asked to take (set_capacity)
+constexpr int64_t kMetaMax = 1280;      // the most entries a tier can be asked to take (set_capacity)
 
-struct Meta {                           // one block, uploaded with one copy per layer
-    unsigned long long ptr[kMetaMax];
-    int32_t start[kMetaMax + 1];
-    int32_t dst[kMetaMax];
-    int32_t tok[kMetaMax];
-    int32_t count[4];                   // [0] groups, [1] entries
-    int32_t out_row[kMetaMax];          // multi-GPU: compact row -> entry row in the host `out`
-    uint32_t vec_off[kMetaMax];         // STQ/EXL3 v8: per-group scale vector byte offset
-    uint32_t dn_off[kMetaMax];          // STQ/EXL3 v8: per-group down matrix byte offset
-    int32_t gu_idx[kMetaMax];           // STQ/EXL3 v8: bucketed group indices for gate/up
-    int32_t d_idx[kMetaMax];            // STQ/EXL3 v8: bucketed group indices for down
+// Host and device see the same packed plan sized for the window's capacity (tokens x top-k), shrinking per-layer
+// PCIe metadata transfer from ~24 KiB to <1 KiB for decode windows.
+struct Meta {
+    unsigned long long* ptr;
+    int32_t *start, *dst, *tok, *count, *out_row;
+    uint32_t *vec_off, *dn_off;   // STQ/EXL3 v8 only
+    int32_t *gu_idx, *d_idx;
+    int base_words, full_words;
+
+    // Two words per pointer, four index arrays, one terminal start, and three counts (groups, entries, signal).
+    static constexpr int words(int64_t cap) { return (int) (6 * cap + 4); }
+    static constexpr int stq_words(int64_t cap) { return words(cap) + (int) (4 * cap); }
+
+    Meta(void* block, int64_t cap)
+        : ptr(static_cast<unsigned long long*>(block)),
+          start(reinterpret_cast<int32_t*>(ptr + cap)), dst(start + cap + 1), tok(dst + cap),
+          count(tok + cap), out_row(count + 3),
+          vec_off(reinterpret_cast<uint32_t*>(out_row + cap)), dn_off(vec_off + cap),
+          gu_idx(reinterpret_cast<int32_t*>(dn_off + cap)), d_idx(gu_idx + cap),
+          base_words(words(cap)), full_words(stq_words(cap)) {}
 };
-static_assert(offsetof(Meta, vec_off) % 4 == 0, "base Meta must be 4-byte aligned");
-static_assert(sizeof(Meta) % 4 == 0, "Meta must be 4-byte aligned");
-constexpr int kBaseMetaWords = (int) (offsetof(Meta, vec_off) / 4);
-constexpr int kFullMetaWords = (int) (sizeof(Meta) / 4);
+constexpr size_t kMetaBytes = Meta::stq_words(kMetaMax) * sizeof(uint32_t);
 
 /// Switches the calling thread to `dev` and back.  The engine's own thread lives on device 0.
 struct On {

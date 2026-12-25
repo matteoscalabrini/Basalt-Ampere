@@ -52,6 +52,8 @@ __global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n
 }
 
 __global__ void k_copy_words(const int* src, int* dst, int n) {
+    if (threadIdx.x == 0) __threadfence_system();
+    __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 

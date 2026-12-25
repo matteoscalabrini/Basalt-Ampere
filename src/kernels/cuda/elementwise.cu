@@ -206,14 +206,71 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
     check_launch("doorbell_wait");
 }
 
-__global__ void wait_word_kernel(const volatile uint32_t* word, uint32_t value) {
-    while (*word != value) spin_pause();
-    __threadfence_system();
+__global__ void wait_word_kernel(const uint32_t* word, uint32_t value) {
+    doorbell_spin(word, value, nullptr, 1);
 }
 
 void wait_word(const uint32_t* word, uint32_t value, void* stream) {
     wait_word_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value);
     check_launch("wait_word");
+}
+
+__global__ void wait_words_mask_kernel(const uint32_t* words, uint32_t value, uint32_t mask) {
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        if (mask & (1u << c)) doorbell_spin(words + c, value, nullptr, 1);
+    }
+}
+
+void wait_words_mask(const uint32_t* words, uint32_t value, uint32_t mask, void* stream) {
+    if (words == nullptr || mask == 0u) return;
+    wait_words_mask_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(words, value, mask);
+    check_launch("wait_words_mask");
+}
+
+__global__ void wait_next_word_kernel(const uint32_t* word, uint32_t* d_seen) {
+    const uint32_t want = *d_seen + 1u;
+    doorbell_spin(word, want, nullptr, 1);
+    *d_seen = want;
+}
+
+void wait_next_word(const uint32_t* word, uint32_t* d_seen, void* stream) {
+    if (word == nullptr || d_seen == nullptr) return;
+    wait_next_word_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, d_seen);
+    check_launch("wait_next_word");
+}
+
+__global__ void copy_q8_and_meta_kernel(const uint4* __restrict__ src_q8_4, uint4* __restrict__ dst_q8_4,
+                                        int q8_vecs, const uint32_t* __restrict__ src_q8,
+                                        uint32_t* __restrict__ dst_q8, int q8_words, int qblocks,
+                                        const uint32_t* __restrict__ src_meta, uint32_t* __restrict__ dst_meta,
+                                        int meta_words) {
+    if ((int) blockIdx.x < qblocks) {
+        const int idx = (int) blockIdx.x * blockDim.x + threadIdx.x;
+        if (src_q8_4 != nullptr) {
+            if (idx < q8_vecs) dst_q8_4[idx] = src_q8_4[idx];
+        } else {
+            if (idx < q8_words) dst_q8[idx] = src_q8[idx];
+        }
+    } else {
+        const int idx = (int) (blockIdx.x - (unsigned) qblocks) * blockDim.x + threadIdx.x;
+        if (idx < meta_words) dst_meta[idx] = src_meta[idx];
+    }
+}
+
+void copy_q8_and_meta(const void* src_q8, void* dst_q8, int q8_words, const void* src_meta, void* dst_meta,
+                      int meta_words, void* stream) {
+    const bool vec4 = q8_words > 0 && (q8_words & 3) == 0 && src_q8 != nullptr && dst_q8 != nullptr &&
+                      ((uintptr_t) src_q8 & 15) == 0 && ((uintptr_t) dst_q8 & 15) == 0;
+    const int q8_vecs = vec4 ? (q8_words >> 2) : 0;
+    const int qblocks = q8_words > 0 ? ((vec4 ? q8_vecs : q8_words) + 255) / 256 : 0;
+    const int mblocks = meta_words > 0 ? (meta_words + 255) / 256 : 0;
+    if (qblocks + mblocks <= 0) return;
+    copy_q8_and_meta_kernel<<<(unsigned) (qblocks + mblocks), 256, 0, (cudaStream_t) stream>>>(
+        vec4 ? (const uint4*) src_q8 : nullptr, vec4 ? (uint4*) dst_q8 : nullptr, q8_vecs,
+        (const uint32_t*) src_q8, (uint32_t*) dst_q8, q8_words, qblocks,
+        (const uint32_t*) src_meta, (uint32_t*) dst_meta, meta_words);
+    check_launch("copy_q8_and_meta");
 }
 
 __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
@@ -277,13 +334,27 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     }
 }
 namespace {
-__global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
-                                    int64_t w4, const int32_t* __restrict__ count) {
-    const int64_t r = blockIdx.x;
+__device__ __forceinline__ void scatter_rows_stage(const float4* __restrict__ src, float4* dst,
+                                                   const int32_t* __restrict__ rows, int64_t w4,
+                                                   const int32_t* __restrict__ count, int64_t r) {
     if (count && r >= *count) return;
     const float4* s = src + r * w4;
     float4* d = dst + (int64_t) rows[r] * w4;
     for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
+}
+__device__ __forceinline__ void signal_word_if_nonzero_stage(uint32_t* dst, const uint32_t* __restrict__ val_ptr) {
+    const uint32_t val = *val_ptr;
+    if (val != 0u) {
+        __threadfence_system();
+        doorbell_store_release(dst, val);
+    }
+}
+__global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
+                                    int64_t w4, const int32_t* __restrict__ count) {
+    scatter_rows_stage(src, dst, rows, w4, count, blockIdx.x);
+}
+__global__ void signal_word_if_nonzero_kernel(uint32_t* dst, const uint32_t* __restrict__ val_ptr) {
+    signal_word_if_nonzero_stage(dst, val_ptr);
 }
 }  // namespace
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
@@ -295,6 +366,16 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
     }
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4,
                                                                          count);
+    check_launch("scatter_rows_f32");
+}
+void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream) {
+    if (dst == nullptr || val_ptr == nullptr) return;
+    if (((uintptr_t) dst & 3) != 0 || ((uintptr_t) val_ptr & 3) != 0) {
+        basalt::log::error("basalt", "signal_word_if_nonzero: pointers must be 4-byte aligned");
+        std::exit(1);
+    }
+    signal_word_if_nonzero_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(dst, val_ptr);
+    check_launch("signal_word_if_nonzero");
 }
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
     if (n <= 0) return;
