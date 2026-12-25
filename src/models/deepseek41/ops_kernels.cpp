@@ -3,6 +3,7 @@
 #include "models/deepseek41/tp_attn.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/numa.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -269,7 +270,32 @@ bool KernelOps::arm_tp_attn(int il, int T, std::string& err) {
     TpAttn* tp = m_.tp_attn();
     if (!tp || card_ != 0) return true;
     if (il == 0 && tp->n_layers() == g_.n_layers) {
-        if (!tp->arm_window(T, q_, rope_[0], rope_[1], g_.compress_ratio, err)) return false;
+        // Prepare (preload + capture + instantiate) BOTH PeerExperts and TpAttn window graphs while all peer GPUs
+        // are completely idle (zero spinning kernels on any peer stream) before launching either window graph.
+        if (tier_ && tier_->peer_split().on() && !tier_->has_peer_moves() &&
+            platform::decode_bus_mode() == platform::DecodeBusMode::CpuOnly && g_.n_layers > 1) {
+            const ExpertLayer& el0 = m_.pack().experts[0];
+            bool uniform = !el0.has_per_expert() && !layer_is_exl3(el0);
+            for (int l = 1; uniform && l < g_.n_layers; ++l) {
+                const ExpertLayer& o = m_.pack().experts[(size_t) l];
+                if (o.has_per_expert() || o.gu_type != el0.gu_type || o.d_type != el0.d_type ||
+                    g_.clamp_exp[(size_t) l] != g_.clamp_exp[0]) uniform = false;
+            }
+            if (uniform) {
+                kernels::NativeExpertLayout L =
+                    kernels::native_expert_layout(el0.gu_type, el0.d_type, g_.n_embd, g_.n_ff_exp);
+                L.swiglu_limit = g_.clamp_exp[0];
+                const int K = g_.n_used;
+                for (const auto& p : tier_->peers()) {
+                    if (p && p->p2p_signal()) {
+                        if (!p->prepare_window(L, h_x_, T, K, core::policy::peer_groups(T), g_.n_layers, err))
+                            return false;
+                    }
+                }
+            }
+        }
+        if (!tp->prepare_window(T, q_, rope_[0], rope_[1], g_.compress_ratio, err)) return false;
+        if (!tp->launch_window(T, err)) return false;
         sc_->tp_win_armed = (g_.n_layers > 1);
         return true;
     }

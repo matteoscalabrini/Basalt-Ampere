@@ -111,6 +111,10 @@ public:
     bool p2p_pushed_q8() const { return p2p_pushed_q8_; }
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err, bool overlap_stream = false);
+    /// Preloads kernels and captures (once) the n_layers-deep persistent CUDA graph without launching it yet.
+    /// Must be called while the peer device has no spinning kernels active on other streams.
+    bool prepare_window(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k,
+                        int64_t grid_groups, int n_layers, std::string& err);
     /// Arms a single n_layers-deep persistent CUDA graph on the peer stream for a whole decode window (layers 0..n_layers-1),
     /// eliminating per-layer host cudaSetDevice + cudaGraphLaunch overhead. Subsequent layers in the window call arm_window_next().
     bool arm_window(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,

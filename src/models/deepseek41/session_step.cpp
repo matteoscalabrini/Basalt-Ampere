@@ -213,6 +213,7 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
     cudaGraphExec_t& exec =
         head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
     if (!exec) {
+        if (il > 0) (void) cudaStreamSynchronize(stream_);
         if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
             return fail("cannot begin a graph capture");
         const bool ok = enqueue_head(il, pos, token, stream_, with_prev_tail, T);

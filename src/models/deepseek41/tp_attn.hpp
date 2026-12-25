@@ -127,8 +127,12 @@ public:
     /// Must NOT be called while GPU 0's stream is capturing; for graphed decode call right before cudaGraphLaunch.
     bool arm_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& rope, std::string& err);
 
-    /// Captures (once per R) and launches a single n_layers-deep persistent CUDA graph on each peer stream covering
-    /// layers 0..n_layers-1 back-to-back, replacing 40*n_peers host launches with n_peers launches per window.
+    /// Captures (once per R) each peer's n_layers-deep persistent CUDA graph without launching it yet.
+    bool prepare_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, const RopeTable& rope1,
+                        const std::vector<int>& compress_ratio, std::string& err);
+    /// Launches the already-prepared n_layers-deep persistent CUDA graphs on all peers (pure cudaGraphLaunch).
+    bool launch_window(int R, std::string& err);
+    /// Convenience wrapper: prepare_window + launch_window.
     bool arm_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, const RopeTable& rope1,
                     const std::vector<int>& compress_ratio, std::string& err);
 

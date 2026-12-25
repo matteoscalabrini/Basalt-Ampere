@@ -477,10 +477,10 @@ bool TpAttn::arm_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& rope
     return true;
 }
 
-bool TpAttn::arm_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, const RopeTable& rope1,
-                        const std::vector<int>& compress_ratio, std::string& err) {
+bool TpAttn::prepare_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, const RopeTable& rope1,
+                            const std::vector<int>& compress_ratio, std::string& err) {
     if (R < 1 || R > max_rows_ || (int) compress_ratio.size() < n_layers_) {
-        err = "tp_attn: arm_window out of range (R=" + std::to_string(R) + ")";
+        err = "tp_attn: prepare_window out of range (R=" + std::to_string(R) + ")";
         return false;
     }
     const int H = heads_per_rank_;
@@ -488,61 +488,81 @@ bool TpAttn::arm_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, cons
     const int oa_width = G * kAttnOutRank;
 
     for (int r = 1; r < tp_n_; ++r) {
+        PeerGraphEntry& ge = peer_win_graphs_[(size_t) r][(size_t) R];
+        if (ge.exec && ge.q_dst == d_q_dst_gpu0) continue;
+        core::OnDevice here(devs_[(size_t) r]);
+        cudaStream_t st = peer_stream_[(size_t) r];
+        if (ge.exec) {
+            cudaStreamSynchronize(st);
+            cudaGraphExecDestroy(ge.exec);
+            ge.exec = nullptr;
+        }
+        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            err = "tp_attn: peer window graph capture begin failed on GPU " + std::to_string(devs_[(size_t) r]);
+            return false;
+        }
+        PeerCtrl* ctrl = peer_d_ctrl_[(size_t) r];
+        for (int il = 0; il < n_layers_; ++il) {
+            const RopeTable& rope = compress_ratio[(size_t) il] ? rope1 : rope0;
+            tp_attn_kernels::wait_next_word(&ctrl->go_qb, &ctrl->seen_qb, d_abort_[(size_t) r], st);
+            kernels::native_mmvq(kMxfp8Type, qb_[(size_t) r][(size_t) il], peer_d_qr_q8_[(size_t) r],
+                                 peer_d_q_local_[(size_t) r], kAttnQRank, H * kAttnHeadDim, R, st);
+            rope_rows(peer_d_q_local_[(size_t) r], R * H, kAttnHeadDim, H, peer_d_qpos_[(size_t) r], rope, false, st);
+            tp_attn_kernels::copy_q_local(peer_d_q_local_[(size_t) r], d_q_dst_gpu0, R, H, r * H, st);
+            tp_attn_kernels::signal_seen(&d_ctrl0_->done_qb[r - 1], &ctrl->seen_qb, st);
+
+            tp_attn_kernels::wait_next_word(&ctrl->go_out, &ctrl->seen_out, d_abort_[(size_t) r], st);
+            kernels::native_mxfp8_mmvq_grouped(oa_[(size_t) r][(size_t) il], peer_d_attn_q8_[(size_t) r],
+                                               peer_d_oa_[(size_t) r], kAttnGroupIn, kAttnOutRank, G, R, st);
+            kernels::native_quantize_q8_1(peer_d_oa_[(size_t) r], peer_d_oa_q8_[(size_t) r], oa_width, R, st);
+            kernels::native_mmvq(kMxfp8Type, ob_[(size_t) r][(size_t) il], peer_d_oa_q8_[(size_t) r],
+                                 peer_d_out_local_[(size_t) r], oa_width, kAttnEmbd, R, st);
+            tp_attn_kernels::copy_1d_f4(peer_d_out_local_[(size_t) r], d_out_partial_[(size_t) r],
+                                        (int64_t) R * kAttnEmbd, st);
+            tp_attn_kernels::signal_seen(&d_ctrl0_->done_out[r - 1], &ctrl->seen_out, st);
+        }
+        cudaGraph_t g = nullptr;
+        const cudaError_t ce = cudaStreamEndCapture(st, &g);
+        if (ce != cudaSuccess) {
+            if (g) cudaGraphDestroy(g);
+            err = std::string("tp_attn: peer window graph capture end failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        const cudaError_t ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
+        cudaGraphDestroy(g);
+        if (ci != cudaSuccess) {
+            err = std::string("tp_attn: peer window graph instantiate failed: ") + cudaGetErrorString(ci);
+            return false;
+        }
+        ge.q_dst = d_q_dst_gpu0;
+    }
+    return true;
+}
+
+bool TpAttn::launch_window(int R, std::string& err) {
+    if (R < 1 || R > max_rows_) {
+        err = "tp_attn: launch_window out of range";
+        return false;
+    }
+    for (int r = 1; r < tp_n_; ++r) {
         core::OnDevice here(devs_[(size_t) r]);
         PeerGraphEntry& ge = peer_win_graphs_[(size_t) r][(size_t) R];
-        cudaStream_t st = peer_stream_[(size_t) r];
-        if (!ge.exec || ge.q_dst != d_q_dst_gpu0) {
-            if (ge.exec) {
-                cudaStreamSynchronize(st);
-                cudaGraphExecDestroy(ge.exec);
-                ge.exec = nullptr;
-            }
-            if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
-                err = "tp_attn: peer window graph capture begin failed on GPU " + std::to_string(devs_[(size_t) r]);
-                return false;
-            }
-            PeerCtrl* ctrl = peer_d_ctrl_[(size_t) r];
-            for (int il = 0; il < n_layers_; ++il) {
-                const RopeTable& rope = compress_ratio[(size_t) il] ? rope1 : rope0;
-                tp_attn_kernels::wait_next_word(&ctrl->go_qb, &ctrl->seen_qb, d_abort_[(size_t) r], st);
-                kernels::native_mmvq(kMxfp8Type, qb_[(size_t) r][(size_t) il], peer_d_qr_q8_[(size_t) r],
-                                     peer_d_q_local_[(size_t) r], kAttnQRank, H * kAttnHeadDim, R, st);
-                rope_rows(peer_d_q_local_[(size_t) r], R * H, kAttnHeadDim, H, peer_d_qpos_[(size_t) r], rope, false, st);
-                tp_attn_kernels::copy_q_local(peer_d_q_local_[(size_t) r], d_q_dst_gpu0, R, H, r * H, st);
-                tp_attn_kernels::signal_seen(&d_ctrl0_->done_qb[r - 1], &ctrl->seen_qb, st);
-
-                tp_attn_kernels::wait_next_word(&ctrl->go_out, &ctrl->seen_out, d_abort_[(size_t) r], st);
-                kernels::native_mxfp8_mmvq_grouped(oa_[(size_t) r][(size_t) il], peer_d_attn_q8_[(size_t) r],
-                                                   peer_d_oa_[(size_t) r], kAttnGroupIn, kAttnOutRank, G, R, st);
-                kernels::native_quantize_q8_1(peer_d_oa_[(size_t) r], peer_d_oa_q8_[(size_t) r], oa_width, R, st);
-                kernels::native_mmvq(kMxfp8Type, ob_[(size_t) r][(size_t) il], peer_d_oa_q8_[(size_t) r],
-                                     peer_d_out_local_[(size_t) r], oa_width, kAttnEmbd, R, st);
-                tp_attn_kernels::copy_1d_f4(peer_d_out_local_[(size_t) r], d_out_partial_[(size_t) r],
-                                            (int64_t) R * kAttnEmbd, st);
-                tp_attn_kernels::signal_seen(&d_ctrl0_->done_out[r - 1], &ctrl->seen_out, st);
-            }
-            cudaGraph_t g = nullptr;
-            const cudaError_t ce = cudaStreamEndCapture(st, &g);
-            if (ce != cudaSuccess) {
-                if (g) cudaGraphDestroy(g);
-                err = std::string("tp_attn: peer window graph capture end failed: ") + cudaGetErrorString(ce);
-                return false;
-            }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&ge.exec, g, 0);
-            cudaGraphDestroy(g);
-            if (ci != cudaSuccess) {
-                err = std::string("tp_attn: peer window graph instantiate failed: ") + cudaGetErrorString(ci);
-                return false;
-            }
-            ge.q_dst = d_q_dst_gpu0;
+        if (!ge.exec) {
+            err = "tp_attn: launch_window called before prepare_window";
+            return false;
         }
-        const cudaError_t cl = cudaGraphLaunch(ge.exec, st);
+        const cudaError_t cl = cudaGraphLaunch(ge.exec, peer_stream_[(size_t) r]);
         if (cl != cudaSuccess) {
             err = std::string("tp_attn: peer window graph launch failed: ") + cudaGetErrorString(cl);
             return false;
         }
     }
     return true;
+}
+
+bool TpAttn::arm_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, const RopeTable& rope1,
+                        const std::vector<int>& compress_ratio, std::string& err) {
+    return prepare_window(R, d_q_dst_gpu0, rope0, rope1, compress_ratio, err) && launch_window(R, err);
 }
 
 void TpAttn::enqueue_qb_rank0(int il, int R, const void* d_qr_q8, const int32_t* d_qpos, const RopeTable& rope,

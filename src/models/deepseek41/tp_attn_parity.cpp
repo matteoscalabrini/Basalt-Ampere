@@ -323,6 +323,51 @@ int test_tp_degree(const std::vector<int>& devs, const std::vector<uint8_t>& h_q
         cudaGraphExecDestroy(tp_exec);
     }
 
+    // Multi-layer persistent arm_window test (4 layers back-to-back, capturing GPU 0 graphs lazily mid-window
+    // while peer window graphs are live — exact reproduction of Session::run_head cold warmup!)
+    {
+        constexpr int kNL = 4;
+        constexpr int R = 6;
+        std::vector<const void*> vqb(kNL, h_qb.data()), voa(kNL, h_oa.data()), vob(kNL, h_ob.data());
+        std::vector<int> cr = {0, 0, 1, 2};
+        TpAttn tp_win;
+        if (!tp_win.init_standalone(devs, kNL, kMaxR, vqb, voa, vob, err)) {
+            std::printf("FAIL: tp_win init: %s\n", err.c_str());
+            ++failures;
+        } else {
+            const RopeTable r0 = rope_table_window(), r1 = rope_table_compressed();
+            cudaGraphExec_t g0[kNL] = {};
+            bool win_ok = true;
+            for (int rep = 0; rep < 3 && win_ok; ++rep) {
+                for (int il = 0; il < kNL && win_ok; ++il) {
+                    const RopeTable& r = cr[(size_t) il] ? r1 : r0;
+                    if (!g0[il]) {
+                        if (il > 0) die_cuda(cudaStreamSynchronize(st0), "win sync before cap");
+                        die_cuda(cudaStreamBeginCapture(st0, cudaStreamCaptureModeRelaxed), "win cap begin");
+                        tp_win.enqueue_qb_rank0(il, R, d_qr_q8, d_pos, r, d_q_tp, st0);
+                        tp_win.enqueue_out_rank0(il, R, d_attn_q8, d_out_tp, st0);
+                        cudaGraph_t g = nullptr;
+                        die_cuda(cudaStreamEndCapture(st0, &g), "win cap end");
+                        die_cuda(cudaGraphInstantiateWithFlags(&g0[il], g, 0), "win inst");
+                        cudaGraphDestroy(g);
+                    }
+                    if (il == 0 && !tp_win.arm_window(R, d_q_tp, r0, r1, cr, err)) {
+                        std::printf("FAIL: arm_window rep=%d: %s\n", rep, err.c_str());
+                        win_ok = false;
+                        break;
+                    }
+                    die_cuda(cudaGraphLaunch(g0[il], st0), "win launch");
+                }
+                die_cuda(cudaStreamSynchronize(st0), "win rep sync");
+            }
+            for (int il = 0; il < kNL; ++il)
+                if (g0[il]) cudaGraphExecDestroy(g0[il]);
+            std::printf("  arm_window (%d layers x 3 reps, lazy GPU0 capture mid-window): [%s]\n", kNL,
+                        win_ok ? "PASS" : "FAIL");
+            if (!win_ok) ++failures;
+        }
+    }
+
     cudaFree(d_qr); cudaFree(d_q_ref); cudaFree(d_q_tp); cudaFree(d_attn);
     cudaFree(d_oa_scr); cudaFree(d_out_ref); cudaFree(d_out_tp);
     cudaFree(d_qr_q8); cudaFree(d_attn_q8); cudaFree(d_out_xq); cudaFree(d_pos);
