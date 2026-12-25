@@ -15,6 +15,8 @@ inline constexpr int kQ6kVheadMaxCols = 64;
 /// fitted as head_proxy.cuh fits them and laid out for int8 tensor-core scoring.
 size_t q6k_vproxy_bytes(int n_in, int64_t n);
 void q6k_vproxy_pack(const void* q6k_rows, int n_in, int64_t n, void* proxy, void* stream);
+/// Same 2-bit proxy layout packed directly from BF16 head rows (GGML type 30, n_in 2560 or 5120, n a multiple of 16).
+void bf16_vproxy_pack(const void* bf16_rows, int n_in, int64_t n, void* proxy, void* stream);
 
 /// The two-stage verify head for 1..kQ6kVheadMaxCols columns: y[j * n_out + r] is row r's approximate logit from the
 /// copy, except for the rows within a margin of column j's 64th largest approximate logit, which are rescored exactly
@@ -28,5 +30,8 @@ bool q6k_vhead_supported(int n_in, int n_out, int ncols);
 /// approximate (no rescoring); at `ncols` or more nothing is scored and `y` is left as it was.
 void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                void* scratch, void* stream, const int* col_from = nullptr);
+/// Same two-stage verify head with exact BF16 rescoring (GGML type 30) on candidate rows.
+void bf16_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                void* scratch, void* stream, const int* col_from = nullptr);
 
 }  // namespace basalt::kernels

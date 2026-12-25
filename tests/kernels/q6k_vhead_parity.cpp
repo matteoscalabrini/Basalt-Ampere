@@ -14,6 +14,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -112,14 +113,109 @@ int main(int argc, char** argv) {
     const int iters = argc > 2 ? std::atoi(argv[2]) : 40;
     int n_in = 2560;
     std::string only;
+    bool test_bf16 = false;
     for (int a = 3; a < argc; ++a) {
         const std::string arg = argv[a];
         if (arg == "spread" || arg == "flat") only = arg;
+        else if (arg == "bf16") test_bf16 = true;
         else n_in = std::atoi(argv[a]);
     }
     if (!k::q6k_vhead_supported(n_in, rows, 1)) {
         std::fprintf(stderr, "unsupported shape n_in=%d rows=%d\n", n_in, rows);
         return 2;
+    }
+    if (test_bf16) {
+        const int MT_B = 12;
+        std::mt19937 rng(23);
+        std::normal_distribution<float> nd(0.f, 0.055f);
+        std::vector<uint16_t> hw_bf16((size_t) rows * (size_t) n_in);
+        for (auto& v : hw_bf16) {
+            const __nv_bfloat16 b = __float2bfloat16(nd(rng));
+            std::memcpy(&v, &b, 2);
+        }
+        std::vector<float> hx((size_t) MT_B * (size_t) n_in);
+        std::normal_distribution<float> xd(0.f, 1.f);
+        for (auto& v : hx) v = xd(rng);
+        void *w = nullptr, *xq = nullptr, *proxy = nullptr, *scratch = nullptr, *flush = nullptr;
+        float *x = nullptr, *y0 = nullptr, *y1 = nullptr;
+        ck(cudaMalloc(&w, hw_bf16.size() * 2), "bf16 w");
+        ck(cudaMemcpy(w, hw_bf16.data(), hw_bf16.size() * 2, cudaMemcpyHostToDevice), "bf16 w up");
+        ck(cudaMalloc(&x, hx.size() * 4), "bf16 x");
+        ck(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "bf16 x up");
+        ck(cudaMalloc(&xq, k::native_q8_1_bytes(n_in, MT_B)), "bf16 xq");
+        ck(cudaMalloc(&y0, (size_t) MT_B * (size_t) rows * 4), "bf16 y0");
+        ck(cudaMalloc(&y1, (size_t) MT_B * (size_t) rows * 4), "bf16 y1");
+        const size_t pb = k::q6k_vproxy_bytes(n_in, rows);
+        ck(cudaMalloc(&proxy, pb), "bf16 proxy");
+        ck(cudaMalloc(&scratch, k::q6k_vhead_scratch_bytes()), "bf16 scratch");
+        ck(cudaMemset(scratch, 0, k::q6k_vhead_scratch_bytes()), "bf16 scratch0");
+        ck(cudaMalloc(&flush, 256u << 20), "flush");
+        cudaStream_t s;
+        ck(cudaStreamCreate(&s), "stream");
+        k::native_quantize_q8_1(x, xq, n_in, MT_B, s);
+        k::bf16_vproxy_pack(w, n_in, rows, proxy, s);
+        ck(cudaStreamSynchronize(s), "bf16 pack");
+        cudaEvent_t e0, e1;
+        ck(cudaEventCreate(&e0), "e0");
+        ck(cudaEventCreate(&e1), "e1");
+        int bfail = 0;
+        const int ncs[] = {1, 4, 6, 8, 12};
+        for (int nc : ncs) {
+            k::native_mmvq(30, w, xq, y0, n_in, rows, nc, s);
+            k::bf16_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s);
+            ck(cudaStreamSynchronize(s), "bf16 run");
+            std::vector<float> a((size_t) nc * (size_t) rows), b((size_t) nc * (size_t) rows);
+            ck(cudaMemcpy(a.data(), y0, a.size() * 4, cudaMemcpyDeviceToHost), "a");
+            ck(cudaMemcpy(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost), "b");
+            long top64_bad = 0, argmax_bad = 0;
+            double max_top64_err = 0.0;
+            for (int col = 0; col < nc; ++col) {
+                const float* ac = a.data() + (size_t) col * (size_t) rows;
+                const float* bc = b.data() + (size_t) col * (size_t) rows;
+                std::vector<int> idx((size_t) rows);
+                for (int r = 0; r < rows; ++r) idx[(size_t) r] = r;
+                std::partial_sort(idx.begin(), idx.begin() + 64, idx.end(),
+                                  [&](int i, int j) { return ac[i] > ac[j]; });
+                int b_arg = 0;
+                for (int r = 1; r < rows; ++r)
+                    if (bc[r] > bc[b_arg]) b_arg = r;
+                if (b_arg != idx[0]) ++argmax_bad;
+                for (int k64 = 0; k64 < 64; ++k64) {
+                    const int r = idx[(size_t) k64];
+                    const double diff = std::fabs((double) ac[r] - (double) bc[r]);
+                    if (diff > max_top64_err) max_top64_err = diff;
+                    if (diff > 1e-4) ++top64_bad;
+                }
+            }
+            float tot0 = 0.f, tot1 = 0.f;
+            for (int it = 0; it < iters; ++it) {
+                ck(cudaMemsetAsync(flush, it, 256u << 20, s), "flush0");
+                cudaEventRecord(e0, s);
+                k::native_mmvq(30, w, xq, y0, n_in, rows, nc, s);
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                tot0 += ms;
+                ck(cudaMemsetAsync(flush, it + 17, 256u << 20, s), "flush1");
+                cudaEventRecord(e0, s);
+                k::bf16_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s);
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                cudaEventElapsedTime(&ms, e0, e1);
+                tot1 += ms;
+            }
+            const double u0 = iters > 0 ? 1e3 * tot0 / iters : 0.0;
+            const double u1 = iters > 0 ? 1e3 * tot1 / iters : 0.0;
+            const bool bad = top64_bad > 0 || argmax_bad > 0;
+            std::printf("bf16 n_in %d rows %d ncols %2d: %s (argmax_bad %ld, top64_bad %ld, max_err %.2e) | "
+                        "cold: native_bf16_mmvq %6.1f us | bf16_vhead %6.1f us | %.2fx\n",
+                        n_in, rows, nc, bad ? "FAIL" : "ok", argmax_bad, top64_bad, max_top64_err,
+                        u0, u1, u1 > 0.0 ? u0 / u1 : 0.0);
+            if (bad) bfail = 1;
+        }
+        std::printf("%s\n", bfail ? "bf16_vhead_parity: FAIL" : "bf16_vhead_parity: OK");
+        return bfail;
     }
     const int bpr = n_in / 256;
     const int xblk = n_in / 32;

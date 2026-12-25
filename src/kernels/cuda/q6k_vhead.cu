@@ -2,6 +2,7 @@
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q6_K x q8_1 dot this repeats on rescored rows.
 #include "basalt/kernels/q6k_vhead.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/head_proxy.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -113,6 +114,31 @@ __device__ __forceinline__ float q6k_row_one(const Q6KBlock* __restrict__ w, con
     return warp_sum(t);
 }
 
+// One BF16 row's exact logit against Q8_1 activations by one warp (coalesced 256-byte loads per step: 4 blocks x 8
+// lanes x 4 BF16 elements). Matches native_mmvq(30) to single-ULP FP32 precision.
+template <int BPR>
+__device__ __forceinline__ float bf16_row_one(const uint16_t* __restrict__ w, const int2* __restrict__ x, int lane) {
+    constexpr int XBLK = v_xblk(BPR);
+    static_assert(XBLK % 4 == 0, "bf16_row_one requires XBLK divisible by 4");
+    const int grp = lane >> 3;   // 0..3: block within 4-block group
+    const int sub = lane & 7;    // 0..7: 4-element chunk within 32-element block
+    float acc = 0.0f;
+#pragma unroll 4
+    for (int u0 = 0; u0 < XBLK; u0 += 4) {
+        const int u = u0 + grp;
+        const uint2 w4 = __ldg(reinterpret_cast<const uint2*>(w + (size_t) u * 32 + sub * 4));
+        const int2 e = x[u * 8 + sub];
+        const float d = __int_as_float(e.y);
+        const int qx = e.x;
+        const float s = f32_from_bf16((uint16_t) (w4.x & 0xffffu)) * (float) (int8_t) (qx & 0xff)
+                      + f32_from_bf16((uint16_t) (w4.x >> 16))     * (float) (int8_t) ((qx >> 8) & 0xff)
+                      + f32_from_bf16((uint16_t) (w4.y & 0xffffu)) * (float) (int8_t) ((qx >> 16) & 0xff)
+                      + f32_from_bf16((uint16_t) (w4.y >> 16))     * (float) (int8_t) (qx >> 24);
+        acc = fmaf(d, s, acc);
+    }
+    return warp_sum(acc);
+}
+
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
@@ -149,6 +175,32 @@ __global__ void q6k_vproxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t 
     for (int t = 0; t < 4; ++t) {
         uint32_t word = 0u;
         for (int half = 0; half < 2; ++half)   // registers hi8 (k-offsets 4t..) and 2 + hi8 (16 + 4t..)
+            for (int bb = 0; bb < 4; ++bb)
+                word |= (uint32_t) px::level(w[16 * half + 4 * t + bb], sh) << (8 * bb + 2 * (2 * half + hi8));
+        atomicOr(wq + ((tile * VQ + q) * 32 + gg * 4 + t) * 4 + k, word);
+    }
+    sc[(((tile * VQ + q) * 8 + gg) * 4 + k) * 2 + hi8] = hs;
+}
+
+template <int BPR>
+__global__ void bf16_vproxy_pack_kernel(const uint16_t* __restrict__ bf16, int64_t n, uint32_t* __restrict__ wq,
+                                        __half* __restrict__ sc) {
+    constexpr int XBLK = v_xblk(BPR);
+    constexpr int VQ = v_quads(BPR);
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * XBLK) return;
+    const int64_t row = i / XBLK;
+    const int g = (int) (i % XBLK);
+    const uint16_t* src = bf16 + (size_t) row * (size_t) (BPR * QK) + (size_t) g * 32;
+    float w[32];
+    for (int l = 0; l < 32; ++l) w[l] = f32_from_bf16(src[l]);
+    float sh;
+    const __half hs = px::fit_group<true>(w, sh);
+    const size_t tile = (size_t) (row >> 4);
+    const int rr = (int) (row & 15), gg = rr & 7, hi8 = rr >> 3, q = g / 4, k = g % 4;
+    for (int t = 0; t < 4; ++t) {
+        uint32_t word = 0u;
+        for (int half = 0; half < 2; ++half)
             for (int bb = 0; bb < 4; ++bb)
                 word |= (uint32_t) px::level(w[16 * half + 4 * t + bb], sh) << (8 * bb + 2 * (2 * half + hi8));
         atomicOr(wq + ((tile * VQ + q) * 32 + gg * 4 + t) * 4 + k, word);
@@ -513,11 +565,11 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_wide_kernel(co
 // ncols <= kQ6kVheadMaxCols); whenever another scan step could overflow the list, and at the end of each slab, the
 // block's warps rescore the list, a warp per (row, column).  Every listed row is rescored whatever the count, so a
 // column's rows are the same bits at every window width.
-template <int BPR>
-__global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* __restrict__ w,
-                                                                const Q81Block* __restrict__ x, float* __restrict__ y,
-                                                                int n_out, int ncols, const VScratch* __restrict__ vs,
-                                                                const int* __restrict__ col_from) {
+template <int BPR, bool IsBf16>
+__global__ void __launch_bounds__(VRESCORE) vrescore_kernel(const void* __restrict__ w,
+                                                            const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                            int n_out, int ncols, const VScratch* __restrict__ vs,
+                                                            const int* __restrict__ col_from) {
     constexpr int XBLK = v_xblk(BPR);
     const int slab_max = ncols < 8 ? ncols : 8;
     extern __shared__ __align__(16) int2 xv[];   // up to 8 columns' q8_1 values, then the block's list
@@ -581,7 +633,14 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
                 for (unsigned c = (unsigned) warp; c < n; c += VRESCORE / 32) {
                     const uint32_t e = list[c];
                     const int row = (int) (e & 0x3ffffu), cc = (int) (e >> 18);
-                    const float v = q6k_row_one<BPR>(w + (size_t) row * BPR, xv + (size_t) cc * XBLK * 8, lane);
+                    float v;
+                    if constexpr (IsBf16) {
+                        v = bf16_row_one<BPR>(static_cast<const uint16_t*>(w) + (size_t) row * (size_t) (BPR * QK),
+                                              xv + (size_t) cc * XBLK * 8, lane);
+                    } else {
+                        v = q6k_row_one<BPR>(static_cast<const Q6KBlock*>(w) + (size_t) row * BPR,
+                                             xv + (size_t) cc * XBLK * 8, lane);
+                    }
                     if (lane == 0) y[(size_t) (c0 + cc) * n_out + row] = v;
                 }
                 __syncthreads();
@@ -660,7 +719,7 @@ void vscore_wide_launch(const void* proxy, const void* x, float* y, int n_out, i
                sc, (const Q81Block*) x, y, n_out, ncols, vs, col_from);
 }
 
-template <int BPR>
+template <int BPR, bool IsBf16>
 void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_out, int ncols,
                     VScratch* vs, const int* col_from, cudaStream_t s) {
     static int sms[64] = {};
@@ -671,7 +730,7 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
         if (!ready[dev].load(std::memory_order_relaxed)) {
             cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
             const cudaError_t ae = cudaFuncSetAttribute(
-                q6k_vrescore_kernel<BPR>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) vrescore_smem<BPR>(8));
+                vrescore_kernel<BPR, IsBf16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) vrescore_smem<BPR>(8));
             const cudaError_t we = cudaFuncSetAttribute(
                 q6k_vscore_wide_kernel<BPR>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                 (int) vscore_wide_smem<BPR>(kQ6kVheadMaxCols));
@@ -702,8 +761,8 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
         default: vscore_wide_launch<BPR>(proxy, x_q8_1, y, n_out, ncols, vs, col_from, s); break;
     }
     const int slab_max = ncols < 8 ? ncols : 8;
-    launch_pdl(q6k_vrescore_kernel<BPR>, dim3((unsigned) sms[dev]), dim3(VRESCORE), vrescore_smem<BPR>(slab_max), s,
-               (const Q6KBlock*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
+    launch_pdl(vrescore_kernel<BPR, IsBf16>, dim3((unsigned) sms[dev]), dim3(VRESCORE), vrescore_smem<BPR>(slab_max), s,
+               weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
 }
 
 template <int BPR>
@@ -712,6 +771,14 @@ void vproxy_pack_dispatch(const void* q6k_rows, int64_t n, void* proxy, cudaStre
     const int64_t total = n * v_xblk(BPR);
     q6k_vproxy_pack_kernel<BPR><<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(
         (const Q6KBlock*) q6k_rows, n, (uint32_t*) proxy, (__half*) ((char*) proxy + vlevels_bytes(BPR, n)));
+}
+
+template <int BPR>
+void bf16_vproxy_pack_dispatch(const void* bf16_rows, int64_t n, void* proxy, cudaStream_t s) {
+    cudaMemsetAsync(proxy, 0, vlevels_bytes(BPR, n), s);
+    const int64_t total = n * v_xblk(BPR);
+    bf16_vproxy_pack_kernel<BPR><<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(
+        (const uint16_t*) bf16_rows, n, (uint32_t*) proxy, (__half*) ((char*) proxy + vlevels_bytes(BPR, n)));
 }
 
 constexpr int vhead_bpr(int n_in) {
@@ -744,6 +811,22 @@ void q6k_vproxy_pack(const void* q6k_rows, int n_in, int64_t n, void* proxy, voi
     }
 }
 
+void bf16_vproxy_pack(const void* bf16_rows, int n_in, int64_t n, void* proxy, void* stream) {
+    const int bpr = vhead_bpr(n_in);
+    if (!bpr || n <= 0 || n % 16 != 0) {
+        basalt::log::error("basalt", "bf16_vproxy_pack: unsupported shape (n_in %d, rows %lld)", n_in, (long long) n);
+        std::exit(1);
+    }
+    const auto s = (cudaStream_t) stream;
+    if (bpr == 10) bf16_vproxy_pack_dispatch<10>(bf16_rows, n, proxy, s);
+    else bf16_vproxy_pack_dispatch<20>(bf16_rows, n, proxy, s);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "bf16_vproxy_pack: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 size_t q6k_vhead_scratch_bytes() { return sizeof(VScratch); }
 
 bool q6k_vhead_supported(int n_in, int n_out, int ncols) {
@@ -760,11 +843,29 @@ void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float
     }
     const auto s = (cudaStream_t) stream;
     VScratch* vs = (VScratch*) scratch;
-    if (bpr == 10) vhead_dispatch<10>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
-    else vhead_dispatch<20>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    if (bpr == 10) vhead_dispatch<10, false>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    else vhead_dispatch<20, false>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "q6k_vhead: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void bf16_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                void* scratch, void* stream, const int* col_from) {
+    const int bpr = vhead_bpr(n_in);
+    if (!q6k_vhead_supported(n_in, n_out, ncols) || !proxy || !weights || !x_q8_1 || !y || !scratch) {
+        basalt::log::error("basalt", "bf16_vhead: unsupported shape (n_in %d, n_out %d, ncols %d)", n_in, n_out, ncols);
+        std::exit(1);
+    }
+    const auto s = (cudaStream_t) stream;
+    VScratch* vs = (VScratch*) scratch;
+    if (bpr == 10) vhead_dispatch<10, true>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    else vhead_dispatch<20, true>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "bf16_vhead: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }

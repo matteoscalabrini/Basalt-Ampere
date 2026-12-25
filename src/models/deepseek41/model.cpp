@@ -855,16 +855,18 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
     }
-    // Allocate and pack the optional 2-bit Q6_K verify-head proxy strictly after expert-tier attachment so zero
-    // expert slots are ever displaced and tight or partially GPU-resident cards pay 0 bytes.
+    // Allocate and pack the optional 2-bit verify-head proxy (Q6_K or BF16) strictly after expert-tier attachment so
+    // zero expert slots are ever displaced.
     const DevTensor* head = tensor("output.weight");
-    const bool q6k_head = head && head->ptr && head->type == 14 &&
+    const char* vh_env = std::getenv("BASALT_VHEAD");
+    const bool vh_off = vh_env && vh_env[0] == '0';
+    const bool vhead_ok = !vh_off && head && head->ptr && (head->type == 14 || head->type == 30) &&
                           kernels::q6k_vhead_supported((int) pack_.geo.n_embd, pack_.geo.n_vocab, 1);
-    const size_t pb = q6k_head ? kernels::q6k_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab) : 0;
-    const size_t wsb = q6k_head ? kernels::q6k_vhead_scratch_bytes() : 0;
+    const size_t pb = vhead_ok ? kernels::q6k_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab) : 0;
+    const size_t wsb = vhead_ok ? kernels::q6k_vhead_scratch_bytes() : 0;
     const bool explicit_cap = tiers_.expert_cache > 0 || diag_tier_vram_ >= 0;
     const auto can_fit_vhead = [&](int card, uint64_t need_bytes) -> bool {
-        if (!q6k_head || card < 0 || card >= cards()) return false;
+        if (!vhead_ok || card < 0 || card >= cards()) return false;
         core::OnDevice here(card_device(card));
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -875,27 +877,39 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         const core::SharedKvPool& kvp = kv_pool_[(size_t) card];
         const uint64_t kv_credit = core::policy::kv_floor_credit(
             kvp.reservoir.floor_bytes(), kvp.floor_one_conv, tr.caches, tr.copies, tr.modules);
+        const bool peer_tier = t != nullptr && !t->peers().empty();
         VheadProxyBudget b;
         b.has_q6k_head = true;
         b.explicit_tier_cap = explicit_cap;
         b.all_experts_on_gpu = (t == nullptr) || (t->gpu_slots() >= total_exp);
+        b.allow_partial_gpu = peer_tier;
         b.free_bytes = free_b;
         b.free_floor = t ? t->free_floor() : ((uint64_t) tiers_.vram_reserve_mib << 20);
-        // Preserve remaining KV growth room and kernel-module room beside free_floor.
-        b.headroom_bytes = tr.copies > kv_credit ? tr.copies - kv_credit : 0;
+        // On multi-GPU peer tiers, GPU 0 slots are lendable to elastic KV/prefill growth; keep full module room plus
+        // 512 MiB of KV headroom beside free_floor while placing the 206 MiB proxy into already-unused post-tier VRAM.
+        if (peer_tier && !b.all_experts_on_gpu && !b.explicit_tier_cap) {
+            b.headroom_bytes = tr.modules + (512ull << 20);
+        } else {
+            b.headroom_bytes = tr.copies > kv_credit ? tr.copies - kv_credit : 0;
+        }
         b.proxy_bytes = need_bytes;
         return vhead_proxy_fits(b);
     };
-    if (q6k_head) {
+    if (vhead_ok) {
         const size_t q8b = session_vhead_bytes((int) pack_.geo.n_embd);
         const uint64_t need = (uint64_t) pb + (uint64_t) wsb + (uint64_t) sessions.size() * (uint64_t) q8b;
         if (can_fit_vhead(head_card(), need)) {
             core::OnDevice here(head->device);
             if (cudaMalloc(&vhead_proxy_, pb) == cudaSuccess && cudaMalloc(&vhead_ws_, wsb) == cudaSuccess &&
                 cudaMemset(vhead_ws_, 0, wsb) == cudaSuccess) {
-                kernels::q6k_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+                if (head->type == 30) {
+                    kernels::bf16_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+                } else {
+                    kernels::q6k_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+                }
                 if (cudaDeviceSynchronize() == cudaSuccess) {
-                    basalt::log::info("basalt deepseek41", "q6k_vhead proxy: %.0f MiB on GPU %d",
+                    basalt::log::info("basalt deepseek41", "%s_vhead proxy: %.0f MiB on GPU %d",
+                                      head->type == 30 ? "bf16" : "q6k",
                                       (double) pb / (1024.0 * 1024.0), head->device);
                     for (auto& s : sessions)
                         if (s) attach_session_vhead(*s);

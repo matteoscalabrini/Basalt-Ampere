@@ -68,7 +68,7 @@ void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
         }
         return;
     }
-    if (!allow_owned || d.owned_vproxy || !d.head.p || d.head.type != 14) return;
+    if (!allow_owned || d.owned_vproxy || !d.head.p || (d.head.type != 14 && d.head.type != 30)) return;
     const int V = d.main.geo().n_vocab;
     if (!kernels::q6k_vhead_supported(kN, V, 1)) return;
     const size_t pb = kernels::q6k_vproxy_bytes(kN, (int64_t) V);
@@ -85,7 +85,11 @@ void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
         cudaGetLastError();
         return;
     }
-    kernels::q6k_vproxy_pack(d.head.p, kN, V, d.owned_vproxy, nullptr);
+    if (d.head.type == 30) {
+        kernels::bf16_vproxy_pack(d.head.p, kN, V, d.owned_vproxy, nullptr);
+    } else {
+        kernels::q6k_vproxy_pack(d.head.p, kN, V, d.owned_vproxy, nullptr);
+    }
     if (cudaDeviceSynchronize() != cudaSuccess) {
         cudaFree(d.vhead_ws);
         cudaFree(d.owned_vproxy);
@@ -94,7 +98,8 @@ void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
         cudaGetLastError();
         return;
     }
-    basalt::log::info("basalt deepseek41", "dspark q6k_vhead proxy: %.0f MiB on GPU %d",
+    basalt::log::info("basalt deepseek41", "dspark %s_vhead proxy: %.0f MiB on GPU %d",
+                      d.head.type == 30 ? "bf16" : "q6k",
                       (double) pb / (1024.0 * 1024.0), d.device);
 }
 
