@@ -644,6 +644,17 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
             const int e = ci / gu_per;
             const int r0 = (ci % gu_per) * gu_ch;
             const ExpertJobMulti& j = mjobs_[e];
+            if (j.numa_dirty != nullptr) {
+                const size_t g_row_off = (size_t) (g_ff_r0 + r0) * gu_row;
+                const size_t n_gu_b = (size_t) gu_ch * gu_row;
+                uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g]);
+                if (gateless) {
+                    std::memcpy(dst + (size_t) r0 * gu_row, j.blob + f.up_off + g_row_off, n_gu_b);
+                } else {
+                    std::memcpy(dst + (size_t) r0 * gu_row, j.blob + g_row_off, n_gu_b);
+                    std::memcpy(dst + up_off_s + (size_t) r0 * gu_row, j.blob + f.up_off + g_row_off, n_gu_b);
+                }
+            }
             SplitBufMulti& sb = split_multi_[(size_t) e];
             float* ff_off[MAXT];
             for (int t = 0; t < j.nt; ++t) ff_off[t] = sb.ff[t] + g_ff_r0;
@@ -670,6 +681,12 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
             const int e = ci / d_per;
             const int r0 = (ci % d_per) * d_ch;
             const ExpertJobMulti& j = mjobs_[e];
+            if (j.numa_dirty != nullptr) {
+                const size_t d_row_off = (size_t) (g_d_r0 + r0) * f.d_row;
+                const size_t n_d_b = (size_t) d_ch * f.d_row;
+                uint8_t* dst = const_cast<uint8_t*>(j.numa_blobs[g] + down_off_s);
+                std::memcpy(dst + (size_t) r0 * f.d_row, j.blob + f.down_off + d_row_off, n_d_b);
+            }
             SplitBufMulti& sb = split_multi_[(size_t) e];
             const void* hqp[MAXT];
             float* out_off[MAXT];
@@ -1189,10 +1206,8 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         f.n_ffk == f.n_ff && (f.n_ff % numa_G_ == 0) && ((f.n_ff / numa_G_) % 32 == 0) &&
         (f.n_embd % numa_G_ == 0) && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         bool all_numa = true;
-        bool any_dirty = false;
         for (int i = 0; i < n; ++i) {
             if (jobs[i].fmt != nullptr || jobs[i].numa_blobs[0] == nullptr) { all_numa = false; break; }
-            if (jobs[i].numa_dirty != nullptr) any_dirty = true;
         }
         if (all_numa) {
             nfmt_ = &f;
@@ -1218,7 +1233,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
                             : (g_d % 16 == 0)  ? 16
                             : (g_d % 8 == 0)   ? 8
                                                : 0;
-            numa_host_assist_ = (!any_dirty && !sparse_down && numa_host_group_ >= 0 && gu_ch > 0 && d_ch > 0);
+            numa_host_assist_ = (!sparse_down && numa_host_group_ >= 0 && gu_ch > 0 && d_ch > 0);
             if (numa_host_assist_) {
                 numa_h_gu_chunk_ = gu_ch;
                 numa_h_d_chunk_ = d_ch;

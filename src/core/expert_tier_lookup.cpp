@@ -587,31 +587,47 @@ void ExpertTier::mark_gap(cudaStream_t main) {
 
 void ExpertTier::issue_peer(int layer, int pieces) {
     const uint64_t P = core::policy::kPieceBytes;
-    // the slot's bytes out first, then the incoming expert's in: the stream keeps the order
-    const auto piece = [&](PeerMove& m) {
-        if (m.out_off < m.out_bytes) {
-            peers_[(size_t) m.card]->slot_out(m.slot, m.to, m.out_off, std::min(P, m.out_bytes - m.out_off));
-            m.out_off += P;
-            return;
+    // Coalesce contiguous D2H (slot_out) and H2D (slot_in) pieces into one cudaMemcpyAsync per phase per budget,
+    // matching GPU 0's drain() and cutting per-move CUDA calls by up to 18x.
+    const auto drain_peer = [&](PeerMove& m, int budget) {
+        int used = 0;
+        if (m.out_off < m.out_bytes && budget > 0) {
+            const uint64_t left = m.out_bytes - m.out_off;
+            const int n = (int) std::min<uint64_t>((left + P - 1) / P, (uint64_t) budget);
+            const uint64_t len = std::min<uint64_t>((uint64_t) n * P, left);
+            peers_[(size_t) m.card]->slot_out(m.slot, m.to, m.out_off, len);
+            m.out_off += len;
+            used += n;
+            budget -= n;
         }
-        peers_[(size_t) m.card]->slot_in(m.slot, m.from, m.in_off, std::min(P, m.in_bytes - m.in_off));
-        m.in_off += P;
-        if (m.in_off >= m.in_bytes) m.in_mark = peers_[(size_t) m.card]->mark_in();   // that card's own mark
+        if (m.out_off >= m.out_bytes && m.in_off < m.in_bytes && budget > 0) {
+            const uint64_t left = m.in_bytes - m.in_off;
+            const int n = (int) std::min<uint64_t>((left + P - 1) / P, (uint64_t) budget);
+            const uint64_t len = std::min<uint64_t>((uint64_t) n * P, left);
+            peers_[(size_t) m.card]->slot_in(m.slot, m.from, m.in_off, len);
+            m.in_off += len;
+            if (m.in_off >= m.in_bytes) m.in_mark = peers_[(size_t) m.card]->mark_in();   // that card's own mark
+            used += n;
+        }
+        return used;
     };
     for (PeerMove& m : peer_moves_)
-        if (m.layer == layer)
-            while (m.in_off < m.in_bytes) piece(m);
+        if (m.layer == layer && m.in_off < m.in_bytes)
+            (void) drain_peer(m, std::numeric_limits<int>::max());
     for (size_t i = 0; i < peer_moves_.size() && pieces > 0; ++i)
-        for (PeerMove& m = peer_moves_[i]; m.in_off < m.in_bytes && pieces > 0; --pieces) piece(m);
+        if (peer_moves_[i].in_off < peer_moves_[i].in_bytes)
+            pieces -= drain_peer(peer_moves_[i], pieces);
 }
 
 void ExpertTier::issue(int layer, int pieces) {
     if (gap_marked_) {
-        cudaStreamWaitEvent(copy_stream_, gap_ev_, 0);
-        cudaStreamWaitEvent(out_stream_, gap_ev_, 0);
-        for (size_t c = 0; c < peers_.size(); ++c)   // every card with work queued waits for the gap (an event of any card is legal)
+        if (!queue_.empty()) {
+            cudaStreamWaitEvent(copy_stream_, gap_ev_, 0);
+            cudaStreamWaitEvent(out_stream_, gap_ev_, 0);
+        }
+        for (size_t c = 0; c < peers_.size(); ++c)   // only cards with unissued peer copy bytes wait for the gap
             for (const PeerMove& m : peer_moves_)
-                if (m.card == (int) c) {
+                if (m.card == (int) c && m.in_off < m.in_bytes) {
                     peers_[c]->copies_after(gap_ev_);
                     break;
                 }
