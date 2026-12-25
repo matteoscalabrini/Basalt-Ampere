@@ -26,17 +26,24 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-enum class Mode { Avx2Base, Avx2Vnni, Avx2Disp, Avx512, Neon };
+enum class Mode { Avx2Base, Avx2Vnni, Avx2Disp, Avx2FastBase, Avx2FastVnni, Avx2FastDisp, Avx512, Neon };
 
 const char* mode_name(Mode m) {
     switch (m) {
         case Mode::Avx2Base: return "AVX2-base";
         case Mode::Avx2Vnni: return "AVX2-vnni";
         case Mode::Avx2Disp: return "AVX2";
+        case Mode::Avx2FastBase: return "AVX2-fast";
+        case Mode::Avx2FastVnni: return "AVX2-fvn";
+        case Mode::Avx2FastDisp: return "AVX2-f";
         case Mode::Avx512: return "AVX512";
         case Mode::Neon: return "NEON";
     }
     return "";
+}
+
+bool is_fast_mode(Mode m) {
+    return m == Mode::Avx2FastBase || m == Mode::Avx2FastVnni || m == Mode::Avx2FastDisp;
 }
 
 void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int n, const void* const* act, int nt,
@@ -46,6 +53,9 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Base: cpu::mxfp4_256_gu_rows_base(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Avx2Vnni: cpu::mxfp4_256_gu_rows_vnni(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::mxfp4_256_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
+            case Mode::Avx2FastBase: cpu::mxfp4_256_gu_rows_fast_base(w, stride, up, n, glu, act, nt, out, r0, r1); break;
+            case Mode::Avx2FastVnni: cpu::mxfp4_256_gu_rows_fast_vnni(w, stride, up, n, glu, act, nt, out, r0, r1); break;
+            case Mode::Avx2FastDisp: cpu::mxfp4_256_gu_rows_fast(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Avx512: cpu::mxfp4_512_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Neon: cpu::mxfp4_neon_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
         }
@@ -54,6 +64,9 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Base: cpu::mxfp4_256_down_rows_base(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Avx2Vnni: cpu::mxfp4_256_down_rows_vnni(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::mxfp4_256_down_rows(w, stride, n, act, nt, out, r0, r1); break;
+            case Mode::Avx2FastBase: cpu::mxfp4_256_down_rows_fast_base(w, stride, n, act, nt, out, r0, r1); break;
+            case Mode::Avx2FastVnni: cpu::mxfp4_256_down_rows_fast_vnni(w, stride, n, act, nt, out, r0, r1); break;
+            case Mode::Avx2FastDisp: cpu::mxfp4_256_down_rows_fast(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Avx512: cpu::mxfp4_512_down_rows(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Neon: cpu::mxfp4_neon_down_rows(w, stride, n, act, nt, out, r0, r1); break;
         }
@@ -132,13 +145,13 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, const cpu::Sw
             exp_scale[t][r] = gate ? std::max(std::abs(expected[t][r]), std::abs(da * db)) : std::abs(da);
         }
     }
-    if (gate && glu.gelu) {
-        // gelu's g + 0.044715*g^3 contracts to FMA inside AVX2/AVX-512 TUs; compare bitwise against this mode's
-        // single-token run (token-count, offset and row-slice invariance) while checking against double precision below.
+    if ((gate && glu.gelu) || is_fast_mode(mode)) {
+        // Fast factored-bias path (and gelu FMA contraction) compares bitwise against its own single-token run
+        // (enforcing strict token-count, offset, and row-slice invariance) while checking against double precision below.
         for (int t = 0; t < T; ++t) {
             const void* a1[1] = {act[t]};
             float* o1[1] = {ref[t].data()};
-            run_mode(mode, true, weights.data(), stride, up, n, a1, 1, o1, 0, rows, glu);
+            run_mode(mode, gate, weights.data(), stride, up, n, a1, 1, o1, 0, rows, glu);
         }
     }
     for (int nt = 1; nt <= T; ++nt) {
@@ -238,11 +251,23 @@ int check_extremes(Mode mode) {
     for (int t = 0; t < T; ++t) op[t] = got[t].data();
     for (int nt = 1; nt <= T; ++nt) {
         run_mode(mode, true, weights.data(), stride, up, n, ap, nt, op, 0, rows, glu);
-        for (int t = 0; t < nt; ++t)
-            if (std::memcmp(op[t], ref_gu[t].data(), (size_t) rows * sizeof(float)) != 0) ++bad;
+        for (int t = 0; t < nt; ++t) {
+            if (is_fast_mode(mode)) {
+                for (int r = 0; r < rows; ++r) {
+                    const double err = std::abs((double) op[t][r] - (double) ref_gu[t][r]);
+                    if (!std::isfinite(op[t][r]) || err > 1e-3 + 1e-4 * std::abs((double) ref_gu[t][r])) ++bad;
+                }
+            } else if (std::memcmp(op[t], ref_gu[t].data(), (size_t) rows * sizeof(float)) != 0) ++bad;
+        }
         run_mode(mode, false, weights.data(), stride, up, n, ap, nt, op, 0, rows);
-        for (int t = 0; t < nt; ++t)
-            if (std::memcmp(op[t], ref_dn[t].data(), (size_t) rows * sizeof(float)) != 0) ++bad;
+        for (int t = 0; t < nt; ++t) {
+            if (is_fast_mode(mode)) {
+                for (int r = 0; r < rows; ++r) {
+                    const double err = std::abs((double) op[t][r] - (double) ref_dn[t][r]);
+                    if (!std::isfinite(op[t][r]) || err > 1e-3 + 1e-4 * std::abs((double) ref_dn[t][r])) ++bad;
+                }
+            } else if (std::memcmp(op[t], ref_dn[t].data(), (size_t) rows * sizeof(float)) != 0) ++bad;
+        }
     }
     std::printf("  %-9s extremes n=%d rows=%d: %s\n", mode_name(mode), n, rows, bad ? "FAIL" : "ok");
     return bad;
@@ -378,11 +403,19 @@ void run_bench() {
                 } else {
                     const bool vnni = cpu::cpu_avxvnni_ok(), avx512 = cpu::cpu_avx512_ok();
                     bench_one("AVX2-base", gate, Mode::Avx2Base, nt, 1);
-                    if (vnni) bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, 1);
+                    bench_one("AVX2-fast", gate, Mode::Avx2FastBase, nt, 1);
+                    if (vnni) {
+                        bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, 1);
+                        bench_one("AVX2-fvn", gate, Mode::Avx2FastVnni, nt, 1);
+                    }
                     if (avx512) bench_one("AVX512", gate, Mode::Avx512, nt, 1);
                     if (threads > 1) {
                         bench_one("AVX2-base", gate, Mode::Avx2Base, nt, threads);
-                        if (vnni) bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, threads);
+                        bench_one("AVX2-fast", gate, Mode::Avx2FastBase, nt, threads);
+                        if (vnni) {
+                            bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, threads);
+                            bench_one("AVX2-fvn", gate, Mode::Avx2FastVnni, nt, threads);
+                        }
                         if (avx512) bench_one("AVX512", gate, Mode::Avx512, nt, threads);
                     }
                 }
@@ -409,8 +442,11 @@ int main(int argc, char** argv) {
             std::printf("mxfp4_cpu_rows_test SKIPPED: this CPU lacks AVX2\n");
             return 77;
         }
-        modes = {Mode::Avx2Base, Mode::Avx2Disp};
-        if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Vnni);
+        modes = {Mode::Avx2Base, Mode::Avx2Disp, Mode::Avx2FastBase, Mode::Avx2FastDisp};
+        if (cpu::cpu_avxvnni_ok()) {
+            modes.push_back(Mode::Avx2Vnni);
+            modes.push_back(Mode::Avx2FastVnni);
+        }
         if (cpu::cpu_avx512_ok()) modes.push_back(Mode::Avx512);
     }
 

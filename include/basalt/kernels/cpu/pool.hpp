@@ -364,6 +364,7 @@ private:
     // Multi-node NUMA static-sharded MXFP4 fast path (mode_ = 10, enabled via --numa-shard / BASALT_NUMA_SHARD=1)
     static constexpr int kMaxNuma = 8;
     int numa_G_ = 0;
+    int numa_host_group_ = -1;
     int numa_node_id_[kMaxNuma] = {};
     int numa_first_cpu_[kMaxNuma] = {};
     int numa_gsize_arr_[kMaxNuma] = {};
@@ -371,6 +372,13 @@ private:
     struct alignas(64) NumaCounter { std::atomic<int> v{0}; };
     NumaCounter numa_gu_left_[kMaxNuma];
     alignas(64) std::atomic<int> numa_nodes_ready_{0};
+    // Dynamic host-thread assist for the under-populated NUMA node (e.g., Node 0 with 7 workers + host core 0)
+    bool numa_host_assist_ = false;
+    int numa_h_gu_chunk_ = 0;
+    int numa_h_d_chunk_ = 0;
+    alignas(64) std::atomic<int> numa_h_gu_next_{0};
+    alignas(64) std::atomic<int> numa_h_gu_done_{0};
+    alignas(64) std::atomic<int> numa_h_d_next_{0};
     void drain_numa(int id, uint32_t epoch);
 };
 

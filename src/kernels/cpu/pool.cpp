@@ -160,12 +160,16 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
         const auto discovered = basalt::platform::discover_numa_nodes(kMaxNuma);
         std::vector<int> node_ids;
         std::vector<std::vector<int>> node_cpus;
+        int host_grp = -1;
         for (const auto& nd : discovered) {
             std::vector<int> cpus;
+            bool has_host = false;
             for (int c : nd.cpus) {
+                if (c == reserve_cpu) has_host = true;
                 if (c != reserve_cpu && phys_set.count(c)) cpus.push_back(c);
             }
             if (!cpus.empty()) {
+                if (has_host) host_grp = (int) node_ids.size();
                 node_ids.push_back(nd.node_id);
                 node_cpus.push_back(std::move(cpus));
             }
@@ -204,9 +208,20 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
                         (void) basalt::platform::pin_thread_to_cpus(threads_[(size_t) wi], {node_cpus[(size_t) g][(size_t) l]});
                     }
                 }
+                int max_take = 0;
+                for (int g = 0; g < G; ++g) max_take = (std::max)(max_take, take[(size_t) g]);
+                const char* ha_env = std::getenv("BASALT_NUMA_HOST_ASSIST");
+                const bool ha_ok = !(ha_env && ha_env[0] == '0');
+                if (ha_ok && host_grp >= 0 && take[(size_t) host_grp] < max_take) numa_host_group_ = host_grp;
                 numa_pinned = true;
-                basalt::log::info("basalt", "expert pool: NUMA %d-node static pinning active (%d workers, host core %d free)",
-                                  numa_G_, n_, reserve_cpu);
+                if (numa_host_group_ >= 0) {
+                    basalt::log::info("basalt",
+                                      "expert pool: NUMA %d-node static pinning active (%d workers, host core %d assists node %d)",
+                                      numa_G_, n_, reserve_cpu, numa_node_id_[numa_host_group_]);
+                } else {
+                    basalt::log::info("basalt", "expert pool: NUMA %d-node static pinning active (%d workers, host core %d free)",
+                                      numa_G_, n_, reserve_cpu);
+                }
             }
         }
     }
@@ -575,21 +590,101 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
 }
 
 void ExpertPool::drain_numa(int id, uint32_t epoch) {
-    if (id < 0 || id >= n_ || epoch_.load(std::memory_order_acquire) != epoch) return;
+    if (id >= n_ || (id < 0 && !numa_host_assist_) || epoch_.load(std::memory_order_acquire) != epoch) return;
     const NativeFmt& f = *nfmt_;
     const int G = numa_G_;
-    const int g = numa_group_[(size_t) id];
-    const int lid = numa_lid_[(size_t) id];
-    const int gs = numa_gsize_[(size_t) id];
+    const int g = (id >= 0) ? numa_group_[(size_t) id] : numa_host_group_;
     const int n_exp = fused_n_;
     const int g_ff = (int) f.n_ff / G;
     const int g_ff_r0 = g * g_ff;
-    const int w_r0 = (g_ff * lid) / gs;
-    const int w_r1 = (g_ff * (lid + 1)) / gs;
+    const int g_d = (int) f.n_embd / G;
+    const int g_d_r0 = g * g_d;
     const bool gateless = f.relu2_cap > 0.f;
     const size_t gu_row = gateless ? f.up_row : f.gu_row;
     const size_t up_off_s = (size_t) g_ff * gu_row;
+    const size_t down_off_s = (size_t) (gateless ? 1u : 2u) * (size_t) g_ff * gu_row;
     const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
+    static const bool mxfp4_exact = [] {
+        const char* e = std::getenv("BASALT_MXFP4_EXACT");
+        return e && e[0] == '1';
+    }();
+    auto run_gu = [&](const ExpertJobMulti& j, float* const* ff_off, int r0, int r1) {
+        if (gateless) {
+            if (mxfp4_exact) mxfp4_256_down_rows(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, r0, r1);
+            else mxfp4_256_down_rows_fast(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, r0, r1);
+            const float cap = f.relu2_cap;
+            const bool fin = std::isfinite(cap);
+            for (int t = 0; t < j.nt; ++t) {
+                float* row = ff_off[t];
+                for (int r = r0; r < r1; ++r) {
+                    const float x = row[r];
+                    const float v = (x <= 0.f && fin) ? 0.f : cap * std::tanh(x / cap);
+                    row[r] = v * v;
+                }
+            }
+        } else {
+            if (mxfp4_exact) mxfp4_256_gu_rows(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, r0, r1);
+            else mxfp4_256_gu_rows_fast(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, r0, r1);
+        }
+    };
+    auto run_down = [&](const ExpertJobMulti& j, const void* const* hqp, float* const* out_off, int r0, int r1) {
+        if (mxfp4_exact) mxfp4_256_down_rows(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, hqp, j.nt, out_off, r0, r1);
+        else mxfp4_256_down_rows_fast(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, hqp, j.nt, out_off, r0, r1);
+    };
+
+    if (numa_host_assist_ && g == numa_host_group_) {
+        const int gu_ch = numa_h_gu_chunk_;
+        const int gu_per = g_ff / gu_ch;
+        const int gu_tot = n_exp * gu_per;
+        for (;;) {
+            const int ci = numa_h_gu_next_.fetch_add(1, std::memory_order_relaxed);
+            if (ci >= gu_tot) break;
+            const int e = ci / gu_per;
+            const int r0 = (ci % gu_per) * gu_ch;
+            const ExpertJobMulti& j = mjobs_[e];
+            SplitBufMulti& sb = split_multi_[(size_t) e];
+            float* ff_off[MAXT];
+            for (int t = 0; t < j.nt; ++t) ff_off[t] = sb.ff[t] + g_ff_r0;
+            run_gu(j, ff_off, r0, r0 + gu_ch);
+            if (numa_h_gu_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == gu_tot) {
+                const size_t hq_off = (size_t) (g * (g_ff / 32)) * 34u;
+                for (int ex = 0; ex < n_exp; ++ex) {
+                    const ExpertJobMulti& jx = mjobs_[ex];
+                    SplitBufMulti& sbx = split_multi_[(size_t) ex];
+                    for (int t = 0; t < jx.nt; ++t)
+                        native_quant_q8_0_slice(sbx.ff[t] + g_ff_r0, sbx.hq[t] + hq_off, g_ff);
+                }
+                numa_nodes_ready_.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }
+        while (numa_nodes_ready_.load(std::memory_order_acquire) < G)
+            basalt::platform::cpu_relax();
+        const int d_ch = numa_h_d_chunk_;
+        const int d_per = g_d / d_ch;
+        const int d_tot = n_exp * d_per;
+        for (;;) {
+            const int ci = numa_h_d_next_.fetch_add(1, std::memory_order_relaxed);
+            if (ci >= d_tot) break;
+            const int e = ci / d_per;
+            const int r0 = (ci % d_per) * d_ch;
+            const ExpertJobMulti& j = mjobs_[e];
+            SplitBufMulti& sb = split_multi_[(size_t) e];
+            const void* hqp[MAXT];
+            float* out_off[MAXT];
+            for (int t = 0; t < j.nt; ++t) {
+                hqp[t] = sb.hq[t];
+                out_off[t] = j.out[t] + g_d_r0;
+            }
+            run_down(j, hqp, out_off, r0, r0 + d_ch);
+        }
+        if (id >= 0) done_.fetch_add(1, std::memory_order_release);
+        return;
+    }
+
+    const int lid = numa_lid_[(size_t) id];
+    const int gs = numa_gsize_[(size_t) id];
+    const int w_r0 = (g_ff * lid) / gs;
+    const int w_r1 = (g_ff * (lid + 1)) / gs;
 
     for (int e = 0; e < n_exp; ++e) {
         const ExpertJobMulti& j = mjobs_[e];
@@ -607,26 +702,9 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
         SplitBufMulti& sb = split_multi_[(size_t) e];
         float* ff_off[MAXT];
         for (int t = 0; t < j.nt; ++t) ff_off[t] = sb.ff[t] + g_ff_r0;
-        if (gateless) {
-            mxfp4_256_down_rows(j.numa_blobs[g], gu_row, (int) f.n_embd, j.nact, j.nt, ff_off, w_r0, w_r1);
-            const float cap = f.relu2_cap;
-            const bool fin = std::isfinite(cap);
-            for (int t = 0; t < j.nt; ++t) {
-                float* row = ff_off[t];
-                for (int r = w_r0; r < w_r1; ++r) {
-                    const float x = row[r];
-                    const float v = (x <= 0.f && fin) ? 0.f : cap * std::tanh(x / cap);
-                    row[r] = v * v;
-                }
-            }
-        } else {
-            mxfp4_256_gu_rows(j.numa_blobs[g], gu_row, up_off_s, (int) f.n_embd, glu, j.nact, j.nt, ff_off, w_r0, w_r1);
-        }
+        run_gu(j, ff_off, w_r0, w_r1);
     }
 
-    const int g_d = (int) f.n_embd / G;
-    const int g_d_r0 = g * g_d;
-    const size_t down_off_s = (size_t) (gateless ? 1u : 2u) * (size_t) g_ff * gu_row;
     static const bool sparse_down_opt = [] {
         const char* e = std::getenv("BASALT_NUMA_SPARSE_DOWN");
         return e && e[0] == '1';
@@ -704,7 +782,7 @@ void ExpertPool::drain_numa(int id, uint32_t epoch) {
                 hqp[t] = sb.hq[t];
                 out_off[t] = j.out[t] + g_d_r0;
             }
-            mxfp4_256_down_rows(j.numa_blobs[g] + down_off_s, f.d_row, (int) f.n_ff, hqp, j.nt, out_off, wd_r0, wd_r1);
+            run_down(j, hqp, out_off, wd_r0, wd_r1);
         }
     }
     done_.fetch_add(1, std::memory_order_release);
@@ -715,7 +793,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
     // Acquire the group map too, since drain_groups reads it before the first claim.
     const int mode = mode_.load(std::memory_order_acquire);
     if (mode == 10) {
-        if (id >= 0) drain_numa(id, epoch);
+        if (id >= 0 || numa_host_assist_) drain_numa(id, epoch);
         return;
     }
     if (mode == 9) {
@@ -1109,8 +1187,10 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         f.n_ffk == f.n_ff && (f.n_ff % numa_G_ == 0) && ((f.n_ff / numa_G_) % 32 == 0) &&
         (f.n_embd % numa_G_ == 0) && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         bool all_numa = true;
+        bool any_dirty = false;
         for (int i = 0; i < n; ++i) {
             if (jobs[i].fmt != nullptr || jobs[i].numa_blobs[0] == nullptr) { all_numa = false; break; }
+            if (jobs[i].numa_dirty != nullptr) any_dirty = true;
         }
         if (all_numa) {
             nfmt_ = &f;
@@ -1120,6 +1200,24 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
             for (int g = 0; g < numa_G_; ++g)
                 numa_gu_left_[g].v.store(numa_gsize_arr_[g], std::memory_order_relaxed);
             numa_nodes_ready_.store(0, std::memory_order_relaxed);
+            static const bool sparse_down_opt = [] {
+                const char* e = std::getenv("BASALT_NUMA_SPARSE_DOWN");
+                return e && e[0] == '1';
+            }();
+            const int g_ff = (int) f.n_ff / numa_G_;
+            const int g_d = (int) f.n_embd / numa_G_;
+            const bool sparse_down = sparse_down_opt && (f.relu2_cap > 0.f) && cpu_avx2_ok() &&
+                                     mxfp4_sparse_down_fits(g_d, (int) f.n_ff);
+            const int gu_ch = (n >= 2 && g_ff % 16 == 0) ? 16 : (g_ff % 8 == 0) ? 8 : (g_ff % 12 == 0) ? 12 : 0;
+            const int d_ch = (g_d % 16 == 0) ? 16 : (g_d % 8 == 0) ? 8 : 0;
+            numa_host_assist_ = (!any_dirty && !sparse_down && numa_host_group_ >= 0 && gu_ch > 0 && d_ch > 0);
+            if (numa_host_assist_) {
+                numa_h_gu_chunk_ = gu_ch;
+                numa_h_d_chunk_ = d_ch;
+                numa_h_gu_next_.store(0, std::memory_order_relaxed);
+                numa_h_gu_done_.store(0, std::memory_order_relaxed);
+                numa_h_d_next_.store(0, std::memory_order_relaxed);
+            }
             mode_.store(10, std::memory_order_release);
             njobs_ = n_;
             pend_epoch_ = begin_batch(n_);
