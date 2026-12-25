@@ -655,7 +655,19 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
 
 void ExpertTier::grow_start() {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
-    const int64_t n = ext_n_;
+    int64_t n = ext_n_;
+    // After startup, elastic KV and CUDA graphs may consume part of the VRAM originally left for ext_;
+    // clamp to the largest slot count that still fits above free_floor_ instead of failing all-or-nothing.
+    if (token_ > 0 && homes_.main == 0 && partial_lend() && !peers_.empty() && !any_per_expert()) {
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        if (core::device_memory(-1, free_b, total_b, why)) {
+            const int64_t fit = core::policy::grow_slots(free_b, 0, free_floor_, one_each_, per_layer_,
+                                                         per_layer_ + ext_n_, cap_per_layer_);
+            if (fit < n) n = fit;
+            if (n < 1) return;
+        }
+    }
     std::vector<int64_t> slot_bytes;
     std::vector<uint64_t> caps;
     bool any_tiered = false;

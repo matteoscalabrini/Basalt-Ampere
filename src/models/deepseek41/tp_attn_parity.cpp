@@ -246,25 +246,69 @@ int test_tp_degree(const std::vector<int>& devs, const std::vector<uint8_t>& h_q
         }
 
         if (!tp.open_prefill(err) ||
-            !tp.prefill_qb(0, S, p_qr, p_pos, rope, p_q_tp, st0, err) ||
-            !tp.prefill_out(0, S, p_attn, p_out_tp, st0, err)) {
-            std::printf("FAIL: prefill: %s\n", err.c_str());
+            !tp.begin_prefill_layer(0, st0, err) ||
+            !tp.wait_prefill_qb(st0, err)) {
+            std::printf("FAIL: prefill qb gather: %s\n", err.c_str());
             ++failures;
         } else {
-            die_cuda(cudaStreamSynchronize(st0), "sync prefill");
-            std::vector<float> q_ref((size_t) S * kAttnHeads * kAttnHeadDim), q_tp(q_ref.size());
-            std::vector<float> out_ref((size_t) S * kAttnEmbd), out_tp(out_ref.size());
-            die_cuda(cudaMemcpy(q_ref.data(), p_q_ref, q_ref.size() * 4, cudaMemcpyDeviceToHost), "down pq_ref");
-            die_cuda(cudaMemcpy(q_tp.data(), p_q_tp, q_tp.size() * 4, cudaMemcpyDeviceToHost), "down pq_tp");
-            die_cuda(cudaMemcpy(out_ref.data(), p_out_ref, out_ref.size() * 4, cudaMemcpyDeviceToHost), "down pout_ref");
-            die_cuda(cudaMemcpy(out_tp.data(), p_out_tp, out_tp.size() * 4, cudaMemcpyDeviceToHost), "down pout_tp");
-            const DiffStats dq = compare(q_tp, q_ref);
-            const DiffStats dout = compare(out_tp, out_ref);
-            const double rel_max = dout.max_ref > 0.0 ? dout.max_abs / dout.max_ref : dout.max_abs;
-            const bool ok = dq.bitwise && dout.rel_rms < 1e-6 && rel_max < 2e-6;
-            std::printf("  prefill S=%d: qb bitwise=%s (max=%.3g) | out max=%.3g rel_max=%.3g rel_rms=%.3g [%s]\n",
-                        S, dq.bitwise ? "YES" : "NO", dq.max_abs, dout.max_abs, rel_max, dout.rel_rms, ok ? "PASS" : "FAIL");
-            if (!ok) ++failures;
+            mmq::quantize(p_qr, nullptr, p_xq, kMxfp8, kAttnQRank, kAttnQRank, S, st0);
+            {
+                mmq::Product p{tp.pf_qb(), kMxfp8, kAttnHeads * kAttnHeadDim, kAttnQRank,
+                               mmq::matrix_bytes(kMxfp8, kAttnHeads * kAttnHeadDim, kAttnQRank), 1, p_xq, p_bounds,
+                               p_ident, S, S, p_q_tp, kAttnHeads * kAttnHeadDim};
+                ref_ctx.run(p, st0);
+                rope_rows(p_q_tp, S * kAttnHeads, kAttnHeadDim, kAttnHeads, p_pos, rope, false, st0);
+            }
+            if (!tp.wait_prefill_out(st0, err)) {
+                std::printf("FAIL: prefill out gather: %s\n", err.c_str());
+                ++failures;
+            } else {
+                mmq::quantize(p_attn, p_wo_ids, p_xq, kMxfp8, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, st0);
+                mmq::Product pa{tp.pf_oa(), kMxfp8, kAttnOutRank, kAttnGroupIn,
+                                mmq::matrix_bytes(kMxfp8, kAttnOutRank, kAttnGroupIn), kAttnGroups, p_xq, p_bounds + 2,
+                                p_wo_ids, (int64_t) kAttnGroups * S, S, p_oa, kAttnOutRank};
+                ref_ctx.run(pa, st0);
+                mmq::quantize(p_oa, nullptr, p_xq, kMxfp8, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, st0);
+                mmq::Product pb{tp.pf_ob(), kMxfp8, kAttnEmbd, kAttnGroups * kAttnOutRank,
+                                mmq::matrix_bytes(kMxfp8, kAttnEmbd, kAttnGroups * kAttnOutRank), 1, p_xq, p_bounds,
+                                p_ident, S, S, p_out_tp, kAttnEmbd};
+                ref_ctx.run(pb, st0);
+                tp.end_prefill_layer(st0);
+                die_cuda(cudaStreamSynchronize(st0), "sync prefill");
+
+                // Bytewise verification of all 3 gathered weight matrices + MMQ output parity
+                std::vector<uint8_t> g_qb(h_qb.size()), g_oa(h_oa.size()), g_ob(h_ob.size());
+                die_cuda(cudaMemcpy(g_qb.data(), tp.pf_qb(), g_qb.size(), cudaMemcpyDeviceToHost), "down pf_qb");
+                die_cuda(cudaMemcpy(g_oa.data(), tp.pf_oa(), g_oa.size(), cudaMemcpyDeviceToHost), "down pf_oa");
+                die_cuda(cudaMemcpy(g_ob.data(), tp.pf_ob(), g_ob.size(), cudaMemcpyDeviceToHost), "down pf_ob");
+                const bool w_exact = (g_qb == h_qb) && (g_oa == h_oa) && (g_ob == h_ob);
+
+                std::vector<float> q_ref((size_t) S * kAttnHeads * kAttnHeadDim), q_tp(q_ref.size());
+                std::vector<float> out_ref((size_t) S * kAttnEmbd), out_tp(out_ref.size());
+                die_cuda(cudaMemcpy(q_ref.data(), p_q_ref, q_ref.size() * 4, cudaMemcpyDeviceToHost), "down pq_ref");
+                die_cuda(cudaMemcpy(q_tp.data(), p_q_tp, q_tp.size() * 4, cudaMemcpyDeviceToHost), "down pq_tp");
+                die_cuda(cudaMemcpy(out_ref.data(), p_out_ref, out_ref.size() * 4, cudaMemcpyDeviceToHost), "down pout_ref");
+                die_cuda(cudaMemcpy(out_tp.data(), p_out_tp, out_tp.size() * 4, cudaMemcpyDeviceToHost), "down pout_tp");
+                const DiffStats dq = compare(q_tp, q_ref);
+                const DiffStats dout = compare(out_tp, out_ref);
+                const bool ok = w_exact && dq.bitwise && dout.bitwise;
+
+                // Measure raw 40-layer gather latency (unhidden upper bound)
+                constexpr int kG = 40;
+                const auto tg0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < kG; ++i) {
+                    tp.begin_prefill_layer(0, st0, err);
+                    tp.wait_prefill_qb(st0, err);
+                    tp.wait_prefill_out(st0, err);
+                    tp.end_prefill_layer(st0);
+                }
+                die_cuda(cudaStreamSynchronize(st0), "sync gather bench");
+                const double g_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+                std::printf("  prefill S=%d: weights_exact=%s | qb_bitwise=%s out_bitwise=%s | 40L gather=%.1f ms [%s]\n",
+                            S, w_exact ? "YES" : "NO", dq.bitwise ? "YES" : "NO", dout.bitwise ? "YES" : "NO",
+                            g_ms, ok ? "PASS" : "FAIL");
+                if (!ok) ++failures;
+            }
         }
         tp.close_prefill();
         cudaFree(p_qr); cudaFree(p_q_ref); cudaFree(p_q_tp); cudaFree(p_attn);

@@ -762,16 +762,6 @@ void TpAttn::abort_and_sync() {
 bool TpAttn::open_prefill(std::string& err) {
     if (prefill_open_) return true;
     sync_peers();
-    namespace mmq = basalt::prefill::mmq;
-    const int S = kPrefillSub;
-    const int H = heads_per_rank_;
-    const int G = groups_per_rank_;
-    const size_t xq_b = std::max({mmq::q8_bytes(S, kAttnQRank), mmq::q8_bytes((int64_t) S * G, kAttnGroupIn),
-                                  mmq::q8_bytes(S, G * kAttnOutRank), (size_t) 1 << 16});
-    const size_t buf_b = (size_t) S * (size_t) H * kAttnHeadDim * sizeof(float);
-    const size_t oa_b = (size_t) S * (size_t) G * kAttnOutRank * sizeof(float);
-    const size_t out_b = (size_t) S * kAttnEmbd * sizeof(float);
-    const size_t idx_elems = (size_t) G * S + (size_t) G + 4;
 
     auto fail_cleanup = [&](const std::string& msg) {
         for (int r = 0; r < tp_n_; ++r) {
@@ -783,336 +773,169 @@ bool TpAttn::open_prefill(std::string& err) {
         return false;
     };
 
-    for (int r = 0; r < tp_n_; ++r) {
-        core::OnDevice here(devs_[(size_t) r]);
-        PrefillRank& pr = pf_[(size_t) r];
-        auto alloc_d = [](auto** p, size_t bytes) -> bool {
-            void* v = nullptr;
-            if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
-            cudaMemset(v, 0, bytes);
-            *p = reinterpret_cast<decltype(*p)>(v);
-            return true;
-        };
-        if (!alloc_d(&pr.xq, xq_b) || !alloc_d(&pr.buf, buf_b) || !alloc_d(&pr.oa, oa_b) ||
-            !alloc_d(&pr.out, out_b) || !alloc_d(&pr.ident, (size_t) S * sizeof(int32_t))) {
-            return fail_cleanup("tp_attn: out of device memory opening prefill scratch on GPU " +
-                                std::to_string(devs_[(size_t) r]));
-        }
-        for (PrefillIdxSlot& sl : pr.idx) {
-            if (!alloc_d(&sl.wo_ids, idx_elems * sizeof(int32_t)) ||
-                cudaHostAlloc((void**) &sl.h_idx, idx_elems * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
-                return fail_cleanup("tp_attn: out of device memory opening prefill index scratch on GPU " +
-                                    std::to_string(devs_[(size_t) r]));
-            }
-            sl.bounds = sl.wo_ids + (size_t) G * S;
-            sl.n = -1;
-        }
-        if (r > 0) {
-            if (!alloc_d(&pr.qr, (size_t) S * kAttnQRank * sizeof(float)) ||
-                !alloc_d(&pr.pos, (size_t) S * sizeof(int32_t))) {
-                return fail_cleanup("tp_attn: out of device memory opening peer prefill buffers on GPU " +
-                                    std::to_string(devs_[(size_t) r]));
-            }
-        }
-        pr.ctx = std::make_unique<mmq::Context>();
-        mmq::iota(pr.ident, S, nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            return fail_cleanup("tp_attn: prefill iota failed on GPU " + std::to_string(devs_[(size_t) r]));
-        }
-    }
-
-    // GPU 0 holds peer partial output buffers [1..tp_n-1]; rank 0 uses pf_[0].out directly.
     {
         core::OnDevice here(devs_[0]);
-        pf_out_partial_[0] = pf_[0].out;
-        for (int r = 1; r < tp_n_; ++r) {
-            if (cudaMalloc((void**) &pf_out_partial_[(size_t) r], out_b) != cudaSuccess) {
-                return fail_cleanup("tp_attn: out of device memory allocating prefill partial outputs on GPU " +
-                                    std::to_string(devs_[0]));
-            }
+        if (cudaMalloc(&pf_qb_, kQbFullBytes) != cudaSuccess ||
+            cudaMalloc(&pf_oa_, kOaFullBytes) != cudaSuccess ||
+            cudaMalloc(&pf_ob_, kObFullBytes) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&pf_copy_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&pf_ev_layer_done_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&pf_ev_qb_r0_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&pf_ev_out_r0_, cudaEventDisableTiming) != cudaSuccess) {
+            return fail_cleanup("tp_attn: out of device memory opening prefill weight buffers on GPU " +
+                                std::to_string(devs_[0]));
         }
     }
+    for (int r = 1; r < tp_n_; ++r) {
+        core::OnDevice here(devs_[(size_t) r]);
+        if (cudaEventCreateWithFlags(&pf_peer_ev_qb_[(size_t) r], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&pf_peer_ev_out_[(size_t) r], cudaEventDisableTiming) != cudaSuccess) {
+            return fail_cleanup("tp_attn: cannot create prefill peer events on GPU " +
+                                std::to_string(devs_[(size_t) r]));
+        }
+    }
+    pf_layer_done_armed_ = false;
     prefill_open_ = true;
     return true;
 }
 
 void TpAttn::close_prefill() {
-    if (!devs_.empty()) {
-        core::OnDevice here(devs_[0]);
-        for (int r = 1; r < tp_n_; ++r) {
-            if (pf_out_partial_[(size_t) r]) {
-                cudaFree(pf_out_partial_[(size_t) r]);
-                pf_out_partial_[(size_t) r] = nullptr;
-            }
-        }
-        pf_out_partial_[0] = nullptr;
-    }
-    for (int r = 0; r < tp_n_; ++r) {
+    for (int r = 1; r < tp_n_; ++r) {
         if ((size_t) r >= devs_.size()) break;
         core::OnDevice here(devs_[(size_t) r]);
-        PrefillRank& pr = pf_[(size_t) r];
-        if (r > 0 && peer_stream_[(size_t) r]) (void) cudaStreamSynchronize(peer_stream_[(size_t) r]);
-        pr.ctx.reset();
-        for (PrefillIdxSlot& sl : pr.idx) {
-            if (sl.h_idx) cudaFreeHost(sl.h_idx);
-            if (sl.wo_ids) cudaFree(sl.wo_ids);
+        if (peer_stream_[(size_t) r]) (void) cudaStreamSynchronize(peer_stream_[(size_t) r]);
+        if (pf_peer_ev_qb_[(size_t) r]) {
+            cudaEventDestroy(pf_peer_ev_qb_[(size_t) r]);
+            pf_peer_ev_qb_[(size_t) r] = nullptr;
         }
-        if (pr.xq) cudaFree(pr.xq);
-        if (pr.buf) cudaFree(pr.buf);
-        if (pr.oa) cudaFree(pr.oa);
-        if (pr.out) cudaFree(pr.out);
-        if (pr.qr) cudaFree(pr.qr);
-        if (pr.pos) cudaFree(pr.pos);
-        if (pr.ident) cudaFree(pr.ident);
-        pr = {};
+        if (pf_peer_ev_out_[(size_t) r]) {
+            cudaEventDestroy(pf_peer_ev_out_[(size_t) r]);
+            pf_peer_ev_out_[(size_t) r] = nullptr;
+        }
     }
+    if (!devs_.empty()) {
+        core::OnDevice here(devs_[0]);
+        if (pf_copy_stream_) {
+            (void) cudaStreamSynchronize(pf_copy_stream_);
+            cudaStreamDestroy(pf_copy_stream_);
+            pf_copy_stream_ = nullptr;
+        }
+        if (pf_ev_layer_done_) {
+            if (pf_layer_done_armed_) (void) cudaEventSynchronize(pf_ev_layer_done_);
+            cudaEventDestroy(pf_ev_layer_done_);
+            pf_ev_layer_done_ = nullptr;
+        }
+        if (pf_ev_qb_r0_) {
+            cudaEventDestroy(pf_ev_qb_r0_);
+            pf_ev_qb_r0_ = nullptr;
+        }
+        if (pf_ev_out_r0_) {
+            cudaEventDestroy(pf_ev_out_r0_);
+            pf_ev_out_r0_ = nullptr;
+        }
+        if (pf_qb_) { cudaFree(pf_qb_); pf_qb_ = nullptr; }
+        if (pf_oa_) { cudaFree(pf_oa_); pf_oa_ = nullptr; }
+        if (pf_ob_) { cudaFree(pf_ob_); pf_ob_ = nullptr; }
+    }
+    pf_layer_done_armed_ = false;
     prefill_open_ = false;
 }
 
-const TpAttn::PrefillIdxSlot& TpAttn::select_prefill_idx(int rank, int n, cudaStream_t st) {
-    PrefillIdxSlot& sl = pf_[(size_t) rank].idx[n == kPrefillSub ? 0 : 1];
-    if (sl.n == n) return sl;
-    if (sl.n != -1) (void) cudaStreamSynchronize(st);
-    const int G = groups_per_rank_;
-    int32_t* h = sl.h_idx;
-    for (int g = 0; g < G; ++g)
-        for (int t = 0; t < n; ++t) h[(size_t) g * n + t] = t * G + g;
-    int32_t* bd = h + (size_t) G * kPrefillSub;
-    bd[0] = 0;
-    bd[1] = n;
-    for (int g = 0; g <= G; ++g) bd[2 + g] = g * n;
-    const size_t total = ((size_t) G * kPrefillSub + (size_t) G + 3) * sizeof(int32_t);
-    cudaMemcpyAsync(sl.wo_ids, h, total, cudaMemcpyHostToDevice, st);
-    sl.n = n;
-    return sl;
-}
-
-bool TpAttn::prefill_qb(int il, int S, const float* d_qr_gpu0, const int32_t* d_pos_gpu0, const RopeTable& rope,
-                        float* d_q_gpu0, void* stream0, std::string& err) {
+bool TpAttn::begin_prefill_layer(int il, void*, std::string& err) {
     if (!prefill_open_ && !open_prefill(err)) return false;
-    namespace mmq = basalt::prefill::mmq;
-    cudaStream_t st0 = (cudaStream_t) stream0;
-    const int H = heads_per_rank_;
+    const size_t qb_shard = kQbFullBytes / (size_t) tp_n_;
+    const size_t oa_shard = kOaFullBytes / (size_t) tp_n_;
+    const int64_t qb_shard_vecs = (int64_t) (qb_shard / 16);
+    const int64_t oa_shard_vecs = (int64_t) (oa_shard / 16);
+    const int ob_row_vecs = (int) (kObRowBytes / 16);
+    const int ob_shard_vecs = ob_row_vecs / tp_n_;
 
-    for (int t0 = 0; t0 < S; t0 += kPrefillSub) {
-        const int n = std::min(kPrefillSub, S - t0);
-        const float* qr_tile = d_qr_gpu0 + (size_t) t0 * kAttnQRank;
-        const int32_t* pos_tile = d_pos_gpu0 + t0;
-        float* q_tile = d_q_gpu0 + (size_t) t0 * (kAttnHeads * kAttnHeadDim);
-
-        // Posted P2P copy of qr and pos tiles from GPU 0 to each peer on stream0 before releasing peers.
-        {
-            core::OnDevice here(devs_[0]);
-            for (int r = 1; r < tp_n_; ++r) {
-                if (cudaMemcpyPeerAsync(pf_[(size_t) r].qr, devs_[(size_t) r], qr_tile, devs_[0],
-                                        (size_t) n * kAttnQRank * sizeof(float), st0) != cudaSuccess ||
-                    cudaMemcpyPeerAsync(pf_[(size_t) r].pos, devs_[(size_t) r], pos_tile, devs_[0],
-                                        (size_t) n * sizeof(int32_t), st0) != cudaSuccess) {
-                    err = "tp_attn: prefill_qb P2P push failed";
-                    return false;
-                }
-            }
-            if (cudaEventRecord(ev_go_, st0) != cudaSuccess) {
-                err = "tp_attn: prefill_qb event record failed";
-                return false;
-            }
+    // Launch all peer posted-P2P weight pushes first: Phase A pushes qb (overlaps wkv+qa on GPU 0),
+    // Phase B immediately follows with oa + column-scattered ob (overlaps qb+compress+indexer+sparse_mqa on GPU 0).
+    for (int r = 1; r < tp_n_; ++r) {
+        core::OnDevice here(devs_[(size_t) r]);
+        cudaStream_t pst = peer_stream_[(size_t) r];
+        if (pf_layer_done_armed_ && cudaStreamWaitEvent(pst, pf_ev_layer_done_, 0) != cudaSuccess) {
+            err = "tp_attn: begin_prefill_layer peer wait failed";
+            return false;
         }
-
-        // Launch peers first so they overlap rank 0's MMQ GEMM.
-        for (int r = 1; r < tp_n_; ++r) {
-            core::OnDevice here(devs_[(size_t) r]);
-            cudaStream_t pst = peer_stream_[(size_t) r];
-            PrefillRank& pr = pf_[(size_t) r];
-            if (cudaStreamWaitEvent(pst, ev_go_, 0) != cudaSuccess) {
-                err = "tp_attn: prefill_qb wait event failed";
-                return false;
-            }
-            const PrefillIdxSlot& sl = select_prefill_idx(r, n, pst);
-            mmq::quantize(pr.qr, nullptr, pr.xq, kMxfp8Type, kAttnQRank, kAttnQRank, n, pst);
-            mmq::Product p;
-            p.w = qb_[(size_t) r][(size_t) il];
-            p.type = kMxfp8Type;
-            p.w_rows = H * kAttnHeadDim;
-            p.w_cols = kAttnQRank;
-            p.expert_bytes = mmq::matrix_bytes(kMxfp8Type, p.w_rows, p.w_cols);
-            p.n = 1;
-            p.xq = pr.xq;
-            p.bounds = sl.bounds;
-            p.ids = pr.ident;
-            p.total_rows = n;
-            p.max_rows = n;
-            p.dst = pr.buf;
-            p.ld_dst = H * kAttnHeadDim;
-            pr.ctx->run(p, pst);
-            rope_rows(pr.buf, n * H, kAttnHeadDim, H, pr.pos, rope, false, pst);
-            tp_attn_kernels::copy_q_local(pr.buf, q_tile, n, H, r * H, pst);
-            if (cudaEventRecord(peer_ev_done_[(size_t) r], pst) != cudaSuccess) {
-                err = "tp_attn: prefill_qb peer done event failed";
-                return false;
-            }
+        tp_attn_kernels::copy_u4_p2p(qb_[(size_t) r][(size_t) il],
+                                     static_cast<uint8_t*>(pf_qb_) + (size_t) r * qb_shard, qb_shard_vecs, pst);
+        if (cudaEventRecord(pf_peer_ev_qb_[(size_t) r], pst) != cudaSuccess) {
+            err = "tp_attn: begin_prefill_layer peer qb event failed";
+            return false;
         }
+        tp_attn_kernels::copy_u4_p2p(oa_[(size_t) r][(size_t) il],
+                                     static_cast<uint8_t*>(pf_oa_) + (size_t) r * oa_shard, oa_shard_vecs, pst);
+        tp_attn_kernels::scatter_ob_shard_u4(ob_[(size_t) r][(size_t) il], pf_ob_, kAttnEmbd, ob_shard_vecs,
+                                             ob_row_vecs, r * ob_shard_vecs, pst);
+        if (cudaEventRecord(pf_peer_ev_out_[(size_t) r], pst) != cudaSuccess) {
+            err = "tp_attn: begin_prefill_layer peer out event failed";
+            return false;
+        }
+    }
 
-        // Rank 0 runs locally on stream0, then waits on peers.
-        {
-            core::OnDevice here(devs_[0]);
-            PrefillRank& pr0 = pf_[0];
-            const PrefillIdxSlot& sl = select_prefill_idx(0, n, st0);
-            mmq::quantize(qr_tile, nullptr, pr0.xq, kMxfp8Type, kAttnQRank, kAttnQRank, n, st0);
-            mmq::Product p;
-            p.w = qb_[0][(size_t) il];
-            p.type = kMxfp8Type;
-            p.w_rows = H * kAttnHeadDim;
-            p.w_cols = kAttnQRank;
-            p.expert_bytes = mmq::matrix_bytes(kMxfp8Type, p.w_rows, p.w_cols);
-            p.n = 1;
-            p.xq = pr0.xq;
-            p.bounds = sl.bounds;
-            p.ids = pr0.ident;
-            p.total_rows = n;
-            p.max_rows = n;
-            p.dst = pr0.buf;
-            p.ld_dst = H * kAttnHeadDim;
-            pr0.ctx->run(p, st0);
-            rope_rows(pr0.buf, n * H, kAttnHeadDim, H, pos_tile, rope, false, st0);
-            tp_attn_kernels::copy_q_local(pr0.buf, q_tile, n, H, 0, st0);
-            for (int r = 1; r < tp_n_; ++r) {
-                if (cudaStreamWaitEvent(st0, peer_ev_done_[(size_t) r], 0) != cudaSuccess) {
-                    err = "tp_attn: prefill_qb join failed";
-                    return false;
-                }
-            }
+    // Rank 0 copies its local shards on GPU 0's dedicated copy stream (~0.03 ms at 936 GB/s HBM).
+    {
+        core::OnDevice here(devs_[0]);
+        if (pf_layer_done_armed_ && cudaStreamWaitEvent(pf_copy_stream_, pf_ev_layer_done_, 0) != cudaSuccess) {
+            err = "tp_attn: begin_prefill_layer rank0 wait failed";
+            return false;
+        }
+        if (cudaMemcpyAsync(pf_qb_, qb_[0][(size_t) il], qb_shard, cudaMemcpyDeviceToDevice, pf_copy_stream_) != cudaSuccess ||
+            cudaEventRecord(pf_ev_qb_r0_, pf_copy_stream_) != cudaSuccess ||
+            cudaMemcpyAsync(pf_oa_, oa_[0][(size_t) il], oa_shard, cudaMemcpyDeviceToDevice, pf_copy_stream_) != cudaSuccess) {
+            err = "tp_attn: begin_prefill_layer rank0 copy failed";
+            return false;
+        }
+        tp_attn_kernels::scatter_ob_shard_u4(ob_[0][(size_t) il], pf_ob_, kAttnEmbd, ob_shard_vecs, ob_row_vecs, 0,
+                                             pf_copy_stream_);
+        if (cudaEventRecord(pf_ev_out_r0_, pf_copy_stream_) != cudaSuccess) {
+            err = "tp_attn: begin_prefill_layer rank0 out event failed";
+            return false;
         }
     }
     return true;
 }
 
-bool TpAttn::prefill_out(int il, int S, const float* d_attn_gpu0, float* d_out_gpu0, void* stream0, std::string& err) {
-    if (!prefill_open_ && !open_prefill(err)) return false;
-    namespace mmq = basalt::prefill::mmq;
+bool TpAttn::wait_prefill_qb(void* stream0, std::string& err) {
+    core::OnDevice here(devs_[0]);
     cudaStream_t st0 = (cudaStream_t) stream0;
-    const int G = groups_per_rank_;
-    const int oa_width = G * kAttnOutRank;
-
-    for (int t0 = 0; t0 < S; t0 += kPrefillSub) {
-        const int n = std::min(kPrefillSub, S - t0);
-        const float* attn_tile = d_attn_gpu0 + (size_t) t0 * (kAttnHeads * kAttnHeadDim);
-        float* out_tile = d_out_gpu0 + (size_t) t0 * kAttnEmbd;
-
-        // Scatter [n][8][4096] FP32 into rank 0 local buf and peer bufs via posted P2P writes.
-        {
-            core::OnDevice here(devs_[0]);
-            tp_attn_kernels::PeerF32Ptrs dst_peers{};
-            for (int p = 0; p < n_peers_; ++p) dst_peers.p[p] = pf_[(size_t) (p + 1)].buf;
-            tp_attn_kernels::scatter_attn_f32(attn_tile, pf_[0].buf, dst_peers, n_peers_, G, n, st0);
-            if (cudaEventRecord(ev_go_, st0) != cudaSuccess) {
-                err = "tp_attn: prefill_out event record failed";
-                return false;
-            }
-        }
-
-        // Launch peers: wo_a (G groups) -> wo_b (column shard) -> posted P2P copy to pf_out_partial_[r].
-        for (int r = 1; r < tp_n_; ++r) {
-            core::OnDevice here(devs_[(size_t) r]);
-            cudaStream_t pst = peer_stream_[(size_t) r];
-            PrefillRank& pr = pf_[(size_t) r];
-            if (cudaStreamWaitEvent(pst, ev_go_, 0) != cudaSuccess) {
-                err = "tp_attn: prefill_out wait event failed";
-                return false;
-            }
-            const PrefillIdxSlot& sl = select_prefill_idx(r, n, pst);
-            mmq::quantize(pr.buf, sl.wo_ids, pr.xq, kMxfp8Type, kAttnGroupIn, kAttnGroupIn, (int64_t) G * n, pst);
-            mmq::Product pa;
-            pa.w = oa_[(size_t) r][(size_t) il];
-            pa.type = kMxfp8Type;
-            pa.w_rows = kAttnOutRank;
-            pa.w_cols = kAttnGroupIn;
-            pa.expert_bytes = mmq::matrix_bytes(kMxfp8Type, kAttnOutRank, kAttnGroupIn);
-            pa.n = G;
-            pa.xq = pr.xq;
-            pa.bounds = sl.bounds + 2;
-            pa.ids = sl.wo_ids;
-            pa.total_rows = (int64_t) G * n;
-            pa.max_rows = n;
-            pa.dst = pr.oa;
-            pa.ld_dst = kAttnOutRank;
-            pr.ctx->run(pa, pst);
-
-            mmq::quantize(pr.oa, nullptr, pr.xq, kMxfp8Type, oa_width, oa_width, n, pst);
-            mmq::Product pb;
-            pb.w = ob_[(size_t) r][(size_t) il];
-            pb.type = kMxfp8Type;
-            pb.w_rows = kAttnEmbd;
-            pb.w_cols = oa_width;
-            pb.expert_bytes = mmq::matrix_bytes(kMxfp8Type, kAttnEmbd, oa_width);
-            pb.n = 1;
-            pb.xq = pr.xq;
-            pb.bounds = sl.bounds;
-            pb.ids = pr.ident;
-            pb.total_rows = n;
-            pb.max_rows = n;
-            pb.dst = pr.out;
-            pb.ld_dst = kAttnEmbd;
-            pr.ctx->run(pb, pst);
-
-            tp_attn_kernels::copy_1d_f4(pr.out, pf_out_partial_[(size_t) r], (int64_t) n * kAttnEmbd, pst);
-            if (cudaEventRecord(peer_ev_done_[(size_t) r], pst) != cudaSuccess) {
-                err = "tp_attn: prefill_out peer done event failed";
-                return false;
-            }
-        }
-
-        // Rank 0 runs locally, joins peers, and sums partials in strict rank order.
-        {
-            core::OnDevice here(devs_[0]);
-            PrefillRank& pr0 = pf_[0];
-            const PrefillIdxSlot& sl = select_prefill_idx(0, n, st0);
-            mmq::quantize(pr0.buf, sl.wo_ids, pr0.xq, kMxfp8Type, kAttnGroupIn, kAttnGroupIn, (int64_t) G * n, st0);
-            mmq::Product pa;
-            pa.w = oa_[0][(size_t) il];
-            pa.type = kMxfp8Type;
-            pa.w_rows = kAttnOutRank;
-            pa.w_cols = kAttnGroupIn;
-            pa.expert_bytes = mmq::matrix_bytes(kMxfp8Type, kAttnOutRank, kAttnGroupIn);
-            pa.n = G;
-            pa.xq = pr0.xq;
-            pa.bounds = sl.bounds + 2;
-            pa.ids = sl.wo_ids;
-            pa.total_rows = (int64_t) G * n;
-            pa.max_rows = n;
-            pa.dst = pr0.oa;
-            pa.ld_dst = kAttnOutRank;
-            pr0.ctx->run(pa, st0);
-
-            mmq::quantize(pr0.oa, nullptr, pr0.xq, kMxfp8Type, oa_width, oa_width, n, st0);
-            mmq::Product pb;
-            pb.w = ob_[0][(size_t) il];
-            pb.type = kMxfp8Type;
-            pb.w_rows = kAttnEmbd;
-            pb.w_cols = oa_width;
-            pb.expert_bytes = mmq::matrix_bytes(kMxfp8Type, kAttnEmbd, oa_width);
-            pb.n = 1;
-            pb.xq = pr0.xq;
-            pb.bounds = sl.bounds;
-            pb.ids = pr0.ident;
-            pb.total_rows = n;
-            pb.max_rows = n;
-            pb.dst = pr0.out;
-            pb.ld_dst = kAttnEmbd;
-            pr0.ctx->run(pb, st0);
-
-            for (int r = 1; r < tp_n_; ++r) {
-                if (cudaStreamWaitEvent(st0, peer_ev_done_[(size_t) r], 0) != cudaSuccess) {
-                    err = "tp_attn: prefill_out join failed";
-                    return false;
-                }
-            }
-            tp_attn_kernels::reduce_sum_f32(pf_out_partial_[0], pf_out_partial_[1],
-                                            tp_n_ > 2 ? pf_out_partial_[2] : nullptr,
-                                            tp_n_ > 3 ? pf_out_partial_[3] : nullptr,
-                                            tp_n_, out_tile, (int64_t) n * kAttnEmbd, st0);
+    if (cudaStreamWaitEvent(st0, pf_ev_qb_r0_, 0) != cudaSuccess) {
+        err = "tp_attn: wait_prefill_qb rank0 failed";
+        return false;
+    }
+    for (int r = 1; r < tp_n_; ++r) {
+        if (cudaStreamWaitEvent(st0, pf_peer_ev_qb_[(size_t) r], 0) != cudaSuccess) {
+            err = "tp_attn: wait_prefill_qb peer failed";
+            return false;
         }
     }
     return true;
+}
+
+bool TpAttn::wait_prefill_out(void* stream0, std::string& err) {
+    core::OnDevice here(devs_[0]);
+    cudaStream_t st0 = (cudaStream_t) stream0;
+    if (cudaStreamWaitEvent(st0, pf_ev_out_r0_, 0) != cudaSuccess) {
+        err = "tp_attn: wait_prefill_out rank0 failed";
+        return false;
+    }
+    for (int r = 1; r < tp_n_; ++r) {
+        if (cudaStreamWaitEvent(st0, pf_peer_ev_out_[(size_t) r], 0) != cudaSuccess) {
+            err = "tp_attn: wait_prefill_out peer failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+void TpAttn::end_prefill_layer(void* stream0) {
+    if (!prefill_open_) return;
+    core::OnDevice here(devs_[0]);
+    if (cudaEventRecord(pf_ev_layer_done_, (cudaStream_t) stream0) == cudaSuccess) {
+        pf_layer_done_armed_ = true;
+    }
 }
 
 }  // namespace basalt::models::deepseek41

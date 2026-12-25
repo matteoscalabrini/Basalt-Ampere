@@ -29,8 +29,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // decode windows on the warm VRAM tier instead of thrashing the tier
         const int base_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
         const int wide_w = std::min({kMaxWindow, m_.max_spec_window(), m_.batch_rows()});
-        const int step_tail = (dump_dir_.empty() && wide_w >= 24) ? std::max(base_tail, 1024)
-                            : (dump_dir_.empty() && wide_w >= 16) ? std::max(base_tail, 640)
+        const int step_tail = (dump_dir_.empty() && wide_w >= 24) ? std::max(base_tail, 384)
+                            : (dump_dir_.empty() && wide_w >= 16) ? std::max(base_tail, 320)
                             : (dump_dir_.empty() && wide_w >= 6)  ? std::max(base_tail, 192)
                                                                   : base_tail;
         if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {

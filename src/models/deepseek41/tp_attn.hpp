@@ -42,9 +42,6 @@ struct PeerVoidPtrs {
 struct PeerU32Ptrs {
     uint32_t* p[kMaxTpPeers] = {};
 };
-struct PeerF32Ptrs {
-    float* p[kMaxTpPeers] = {};
-};
 struct PeerI32Ptrs {
     int32_t* p[kMaxTpPeers] = {};
 };
@@ -89,16 +86,19 @@ void inc_and_signal_peers(uint32_t* d_seq, PeerU32Ptrs dst_go, int n_peers, void
 void reduce_sum_f32(const float* p0, const float* p1, const float* p2, const float* p3, int tp_n, float* dst,
                     int64_t n_elems, void* stream);
 
-/// Prefill scatter: splits [n][8 groups][4096] FP32 attention output into rank 0 local + peer posted P2P buffers.
-void scatter_attn_f32(const float* src_attn, float* dst_rank0, PeerF32Ptrs dst_peers, int n_peers, int G, int n,
-                      void* stream);
+/// Copies n_vecs uint4s (16 bytes each) using coalesced posted P2P writes (from peer VRAM to GPU 0 VRAM, or D2D).
+void copy_u4_p2p(const void* src, void* dst, int64_t n_vecs, void* stream);
+
+/// Scatters one rank's column-sharded attn_output_b ([n_rows][shard_vecs * 16 B]) into the full row-major
+/// [n_rows][full_row_vecs * 16 B] buffer at column offset col_off_vecs using coalesced uint4 posted P2P writes.
+void scatter_ob_shard_u4(const void* src, void* dst, int n_rows, int shard_vecs, int full_row_vecs,
+                         int col_off_vecs, void* stream);
 
 }  // namespace tp_attn_kernels
 
 class TpAttn {
 public:
     static constexpr int kMaxTp = 4;
-    static constexpr int kPrefillSub = 256;
 
     TpAttn();
     ~TpAttn();
@@ -159,12 +159,20 @@ public:
     /// Waits for all peer attention streams to drain (called before entering prefill).
     void sync_peers() const;
 
-    /// Temporary prefill scratch (allocated during open_batch, freed during close_batch).
+    /// Temporary single-layer prefill weight buffers on GPU 0 (115.5 MiB total, 0 B on peers; freed on close_prefill).
     bool open_prefill(std::string& err);
     void close_prefill();
-    bool prefill_qb(int il, int S, const float* d_qr_gpu0, const int32_t* d_pos_gpu0, const RopeTable& rope,
-                    float* d_q_gpu0, void* stream0, std::string& err);
-    bool prefill_out(int il, int S, const float* d_attn_gpu0, float* d_out_gpu0, void* stream0, std::string& err);
+    /// Begins asynchronous posted-P2P gather of layer `il`'s full qb, oa, ob weights onto GPU 0 (once per layer).
+    bool begin_prefill_layer(int il, void* stream0, std::string& err);
+    /// Makes `stream0` wait until pf_qb() for the active layer is ready on GPU 0.
+    bool wait_prefill_qb(void* stream0, std::string& err);
+    /// Makes `stream0` wait until pf_oa() and pf_ob() for the active layer are ready on GPU 0.
+    bool wait_prefill_out(void* stream0, std::string& err);
+    /// Records completion of `stream0`'s reads of the active layer's gathered weights so the next layer may overwrite them.
+    void end_prefill_layer(void* stream0);
+    const void* pf_qb() const { return pf_qb_; }
+    const void* pf_oa() const { return pf_oa_; }
+    const void* pf_ob() const { return pf_ob_; }
 
 private:
     struct RankCtrl0 {
@@ -190,26 +198,7 @@ private:
     std::vector<uint64_t> single_r_tick_;           // [R] last_used tick if any layer of peer_graphs_[*][*, R] is live
     void evict_single_r(int R);
     void evict_win_r(int R);
-    struct PrefillIdxSlot {
-        int32_t* wo_ids = nullptr; // [G * kPrefillSub]
-        int32_t* bounds = nullptr; // [G + 3]
-        int32_t* h_idx = nullptr;  // pinned host staging
-        int n = -1;
-    };
-    struct PrefillRank {
-        void* xq = nullptr;
-        float* buf = nullptr;      // shared between q_local and attn_local (size kPrefillSub * H * 512)
-        float* oa = nullptr;       // [kPrefillSub][G * 1024]
-        float* out = nullptr;      // [kPrefillSub][5120]
-        float* qr = nullptr;       // peer only: [kPrefillSub][1280]
-        int32_t* pos = nullptr;    // peer only: [kPrefillSub]
-        int32_t* ident = nullptr;  // [kPrefillSub]
-        PrefillIdxSlot idx[2];     // 0: full kPrefillSub tile, 1: tail tile
-        std::unique_ptr<prefill::mmq::Context> ctx;
-    };
-
     bool init_common(const std::vector<int>& devs, int n_layers, int max_rows, std::string& err);
-    const PrefillIdxSlot& select_prefill_idx(int rank, int n, cudaStream_t st);
 
     int tp_n_ = 0;
     int n_peers_ = 0;
@@ -257,10 +246,18 @@ private:
     uint32_t* h_abort_ = nullptr;
     std::array<uint32_t*, kMaxTp> d_abort_ = {};
 
-    // Temporary prefill state
+    // Temporary single-layer prefill weight-gather state (GPU 0 only: 115.5 MiB, 0 B on peers)
     bool prefill_open_ = false;
-    std::array<PrefillRank, kMaxTp> pf_;
-    std::array<float*, kMaxTp> pf_out_partial_ = {};
+    bool pf_layer_done_armed_ = false;
+    void* pf_qb_ = nullptr;
+    void* pf_oa_ = nullptr;
+    void* pf_ob_ = nullptr;
+    cudaStream_t pf_copy_stream_ = nullptr;
+    cudaEvent_t pf_ev_layer_done_ = nullptr;
+    cudaEvent_t pf_ev_qb_r0_ = nullptr;
+    cudaEvent_t pf_ev_out_r0_ = nullptr;
+    std::array<cudaEvent_t, kMaxTp> pf_peer_ev_qb_ = {};
+    std::array<cudaEvent_t, kMaxTp> pf_peer_ev_out_ = {};
 };
 
 }  // namespace basalt::models::deepseek41

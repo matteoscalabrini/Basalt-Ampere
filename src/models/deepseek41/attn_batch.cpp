@@ -134,14 +134,17 @@ public:
             return false;
         }
         if (il == 0 || chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, st);
+        TpAttn* tp = m_.tp_attn();
+        if (tp && !tp->begin_prefill_layer(il, stream, err)) return false;
         for (int s0 = 0; s0 < T; s0 += kSub) {
             const int S = std::min(kSub, T - s0);
             const float* xs = x + (size_t) s0 * kAttnEmbd;
             select_fixed(S, stream);
             if (!dense_in(il, s0, S, xs, stream, err)) return false;
             if (!sub(il, pos0, s0, S, xs, stream, err)) return false;
-            if (!dense_out(il, S, out + (size_t) s0 * kAttnEmbd, stream, err)) return false;
+            if (!dense_out(il, s0, S, out + (size_t) s0 * kAttnEmbd, stream, err)) return false;
         }
+        if (tp) tp->end_prefill_layer(stream);
         return true;
     }
 
@@ -243,33 +246,38 @@ private:
         gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
         const RopeTable& rope = c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0];
+        DevTensor qb_full = *qb;
         if (TpAttn* tp = m_.tp_attn()) {
-            return tp->prefill_qb(il, S, qr_, d_pos_ + s0, rope, q_, stream, err);
+            if (s0 == 0 && !tp->wait_prefill_qb(stream, err)) return false;
+            qb_full.ptr = const_cast<void*>(tp->pf_qb());
         }
-        mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
-        gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        mmq::quantize(qr_, nullptr, xq_, qb_full.type, kAttnQRank, kAttnQRank, S, stream);
+        gemm(&qb_full, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, rope, false, stream);
         return true;
     }
 
-    bool dense_out(int il, int S, float* out, void* stream, std::string& err) {
-        if (TpAttn* tp = m_.tp_attn()) {
-            return tp->prefill_out(il, S, attn_, out, stream, err);
-        }
+    bool dense_out(int il, int s0, int S, float* out, void* stream, std::string& err) {
         namespace mmq = basalt::prefill::mmq;
         const DevTensor *oa = m_.tensor(il, "attn_output_a.weight"), *ob = m_.tensor(il, "attn_output_b.weight");
         if (!oa || !ob) {
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
+        DevTensor oa_full = *oa, ob_full = *ob;
+        if (TpAttn* tp = m_.tp_attn()) {
+            if (s0 == 0 && !tp->wait_prefill_out(stream, err)) return false;
+            oa_full.ptr = const_cast<void*>(tp->pf_oa());
+            ob_full.ptr = const_cast<void*>(tp->pf_ob());
+        }
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
-        mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
+        mmq::quantize(attn_, wo_ids_, xq_, oa_full.type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
         mmq::Product p;
-        p.w = oa->ptr;
-        p.type = oa->type;
+        p.w = oa_full.ptr;
+        p.type = oa_full.type;
         p.w_rows = kAttnOutRank;
         p.w_cols = kAttnGroupIn;
-        p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
+        p.expert_bytes = mmq::matrix_bytes(oa_full.type, kAttnOutRank, kAttnGroupIn);
         p.n = kAttnGroups;
         p.xq = xq_;
         p.bounds = bounds_ + 2;
@@ -279,8 +287,8 @@ private:
         p.dst = oa_;
         p.ld_dst = kAttnOutRank;
         ctx_.run(p, stream);
-        mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
-        gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        mmq::quantize(oa_, nullptr, xq_, ob_full.type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
+        gemm(&ob_full, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
         return true;
     }
 

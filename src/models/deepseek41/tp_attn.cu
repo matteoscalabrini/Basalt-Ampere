@@ -13,7 +13,6 @@ namespace {
 
 constexpr int kQrVecsPerRow = (kAttnQRank / 32) * 36 / 16;      // 1440 / 16 = 90 uint4
 constexpr int kAttnQ8GroupVecs = (kAttnGroupIn / 32) * 36 / 16; // 4608 / 16 = 288 uint4
-constexpr int kAttnF32GroupF4 = kAttnGroupIn / 4;               // 4096 / 4 = 1024 float4
 constexpr int kFullQStrideF4 = (kAttnHeads * kAttnHeadDim) / 4; // 32768 / 4 = 8192 float4
 
 __global__ void __launch_bounds__(256)
@@ -180,23 +179,21 @@ reduce_sum_f32_4_kernel(const float4* __restrict__ p0, const float4* __restrict_
 }
 
 __global__ void __launch_bounds__(256)
-scatter_attn_f32_kernel(const float4* __restrict__ src, float4* __restrict__ dst0, PeerF32Ptrs dst_peers,
-                        int G, int64_t total_f4) {
+copy_u4_p2p_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, int64_t n_vecs) {
     const int64_t stride = (int64_t) gridDim.x * (int64_t) blockDim.x;
-    for (int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x; idx < total_f4;
-         idx += stride) {
-        const int64_t tg = idx >> 10;    // / 1024
-        const int64_t v = idx & 1023;
-        const int64_t t = tg >> 3;
-        const int g = (int) (tg & 7);
-        const int rank = g / G;
-        const int gloc = g - rank * G;
-        const int64_t dst_idx = ((t * G + gloc) << 10) + v;
-        const float4 val = src[idx];
-        if (rank == 0) {
-            dst0[dst_idx] = val;
-        } else {
-            reinterpret_cast<float4*>(dst_peers.p[rank - 1])[dst_idx] = val;
+    for (int64_t i = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x; i < n_vecs; i += stride) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ void __launch_bounds__(128)
+scatter_ob_shard_u4_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst,
+                           int n_rows, int shard_vecs, int full_row_vecs, int col_off_vecs) {
+    for (int row = (int) blockIdx.x; row < n_rows; row += (int) gridDim.x) {
+        const uint4* s = src + (size_t) row * (size_t) shard_vecs;
+        uint4* d = dst + (size_t) row * (size_t) full_row_vecs + col_off_vecs;
+        for (int c = (int) threadIdx.x; c < shard_vecs; c += (int) blockDim.x) {
+            d[c] = s[c];
         }
     }
 }
@@ -287,15 +284,22 @@ void reduce_sum_f32(const float* p0, const float* p1, const float* p2, const flo
     }
 }
 
-void scatter_attn_f32(const float* src_attn, float* dst_rank0, PeerF32Ptrs dst_peers, int n_peers, int G, int n,
-                      void* stream) {
-    (void) n_peers;
-    const int64_t total_f4 = (int64_t) n * kAttnGroups * kAttnF32GroupF4;
-    int64_t blocks = (total_f4 + 255) / 256;
+void copy_u4_p2p(const void* src, void* dst, int64_t n_vecs, void* stream) {
+    if (n_vecs <= 0) return;
+    int64_t blocks = (n_vecs + 255) / 256;
     if (blocks > 256) blocks = 256;
     if (blocks < 1) blocks = 1;
-    scatter_attn_f32_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const float4*>(src_attn), reinterpret_cast<float4*>(dst_rank0), dst_peers, G, total_f4);
+    copy_u4_p2p_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint4*>(src), static_cast<uint4*>(dst), n_vecs);
+}
+
+void scatter_ob_shard_u4(const void* src, void* dst, int n_rows, int shard_vecs, int full_row_vecs,
+                         int col_off_vecs, void* stream) {
+    if (n_rows <= 0 || shard_vecs <= 0) return;
+    int blocks = n_rows;
+    if (blocks > 512) blocks = 512;
+    scatter_ob_shard_u4_kernel<<<(unsigned) blocks, 128, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint4*>(src), static_cast<uint4*>(dst), n_rows, shard_vecs, full_row_vecs, col_off_vecs);
 }
 
 }  // namespace basalt::models::deepseek41::tp_attn_kernels
