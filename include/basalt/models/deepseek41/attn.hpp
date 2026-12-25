@@ -30,7 +30,7 @@ constexpr int kAttnGroups = 8;
 constexpr int kAttnGroupIn = kAttnHeads * kAttnHeadDim / kAttnGroups;   ///< 4096
 constexpr int kAttnOutRank = 1024;                     ///< per group
 constexpr int kAttnWindow = 128;
-constexpr int kAttnMaxTokens = 8;                      ///< tokens of a sparse_mqa call (a session's window)
+constexpr int kAttnMaxTokens = 16;                     ///< tokens of a sparse_mqa call (a session's window)
 constexpr int kAttnMaxRows = 64;                       ///< rows of q_latent, q_heads and attn_out (a batch window's)
 constexpr int kAttnChunk = 64;                         ///< keys per partial-attention block
 

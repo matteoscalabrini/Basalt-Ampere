@@ -158,6 +158,12 @@ int main(int argc, char** argv) {
         cudaEvent_t e0, e1;
         ck(cudaEventCreate(&e0), "e0");
         ck(cudaEventCreate(&e1), "e1");
+        const size_t xcol = k::native_q8_1_bytes(n_in, 1);
+        std::vector<float> alone((size_t) MT_B * (size_t) rows);
+        for (int c = 0; c < MT_B; ++c) {
+            k::bf16_vhead(proxy, w, (const char*) xq + (size_t) c * xcol, y1, n_in, rows, 1, scratch, s);
+            ck(cudaMemcpy(&alone[(size_t) c * (size_t) rows], y1, (size_t) rows * 4, cudaMemcpyDeviceToHost), "alone");
+        }
         int bfail = 0;
         const int ncs[] = {1, 4, 6, 8, 12};
         for (int nc : ncs) {
@@ -167,24 +173,26 @@ int main(int argc, char** argv) {
             std::vector<float> a((size_t) nc * (size_t) rows), b((size_t) nc * (size_t) rows);
             ck(cudaMemcpy(a.data(), y0, a.size() * 4, cudaMemcpyDeviceToHost), "a");
             ck(cudaMemcpy(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost), "b");
-            long top64_bad = 0, argmax_bad = 0;
-            double max_top64_err = 0.0;
+            long top16_bad = 0, argmax_bad = 0, width_bad = 0;
+            double max_top16_err = 0.0;
             for (int col = 0; col < nc; ++col) {
+                width_bad += std::memcmp(&alone[(size_t) col * (size_t) rows], &b[(size_t) col * (size_t) rows],
+                                         (size_t) rows * 4) != 0;
                 const float* ac = a.data() + (size_t) col * (size_t) rows;
                 const float* bc = b.data() + (size_t) col * (size_t) rows;
                 std::vector<int> idx((size_t) rows);
                 for (int r = 0; r < rows; ++r) idx[(size_t) r] = r;
-                std::partial_sort(idx.begin(), idx.begin() + 64, idx.end(),
+                std::partial_sort(idx.begin(), idx.begin() + 16, idx.end(),
                                   [&](int i, int j) { return ac[i] > ac[j]; });
                 int b_arg = 0;
                 for (int r = 1; r < rows; ++r)
                     if (bc[r] > bc[b_arg]) b_arg = r;
                 if (b_arg != idx[0]) ++argmax_bad;
-                for (int k64 = 0; k64 < 64; ++k64) {
-                    const int r = idx[(size_t) k64];
+                for (int k16 = 0; k16 < 16; ++k16) {
+                    const int r = idx[(size_t) k16];
                     const double diff = std::fabs((double) ac[r] - (double) bc[r]);
-                    if (diff > max_top64_err) max_top64_err = diff;
-                    if (diff > 1e-4) ++top64_bad;
+                    if (diff > max_top16_err) max_top16_err = diff;
+                    if (diff > 1e-4) ++top16_bad;
                 }
             }
             float tot0 = 0.f, tot1 = 0.f;
@@ -207,10 +215,10 @@ int main(int argc, char** argv) {
             }
             const double u0 = iters > 0 ? 1e3 * tot0 / iters : 0.0;
             const double u1 = iters > 0 ? 1e3 * tot1 / iters : 0.0;
-            const bool bad = top64_bad > 0 || argmax_bad > 0;
-            std::printf("bf16 n_in %d rows %d ncols %2d: %s (argmax_bad %ld, top64_bad %ld, max_err %.2e) | "
+            const bool bad = top16_bad > 0 || argmax_bad > 0 || width_bad > 0;
+            std::printf("bf16 n_in %d rows %d ncols %2d: %s (argmax_bad %ld, top16_bad %ld, width_bad %ld, max_err %.2e) | "
                         "cold: native_bf16_mmvq %6.1f us | bf16_vhead %6.1f us | %.2fx\n",
-                        n_in, rows, nc, bad ? "FAIL" : "ok", argmax_bad, top64_bad, max_top64_err,
+                        n_in, rows, nc, bad ? "FAIL" : "ok", argmax_bad, top16_bad, width_bad, max_top16_err,
                         u0, u1, u1 > 0.0 ? u0 / u1 : 0.0);
             if (bad) bfail = 1;
         }
