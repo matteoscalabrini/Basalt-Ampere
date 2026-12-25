@@ -266,7 +266,8 @@ void KernelOps::close_batch() {
     if (TpAttn* tp = m_.tp_attn(); tp && card_ == 0) tp->close_prefill();
 }
 
-bool KernelOps::arm_tp_attn(int il, int T, std::string& err) {
+bool KernelOps::prepare_tp_attn(int il, int T, bool& use_win_out, std::string& err, bool force_single) {
+    use_win_out = false;
     TpAttn* tp = m_.tp_attn();
     if (!tp || card_ != 0) return true;
     static const bool peer_win_graph = [] {
@@ -275,7 +276,9 @@ bool KernelOps::arm_tp_attn(int il, int T, std::string& err) {
     }();
     if (il == 0 && tp->n_layers() == g_.n_layers) {
         const uint32_t seen = (T >= 1 && T <= kMaxRows) ? ++sc_->tp_win_seen[T] : 1u;
-        const bool use_win = (T <= m_.max_spec_window()) || (seen >= 3u);
+        const bool hot_small = T <= std::min(m_.max_spec_window(), 6);
+        const bool use_win = !force_single && ((hot_small && seen >= 2u) || (!hot_small && seen >= 3u));
+        use_win_out = use_win;
         if (use_win) {
             // Prepare (preload + capture + instantiate) BOTH PeerExperts and TpAttn window graphs while all peer GPUs
             // are completely idle (zero spinning kernels on any peer stream) before launching either window graph.
@@ -301,19 +304,36 @@ bool KernelOps::arm_tp_attn(int il, int T, std::string& err) {
                     }
                 }
             }
-            if (!tp->prepare_window(T, q_, rope_[0], rope_[1], g_.compress_ratio, err)) return false;
-            if (!tp->launch_window(T, err)) return false;
-            sc_->tp_win_armed = (g_.n_layers > 1);
-            return true;
+            return tp->prepare_window(T, q_, rope_[0], rope_[1], g_.compress_ratio, err);
         }
         sc_->tp_win_armed = false;
     }
     if (sc_->tp_win_armed) {
-        if (il + 1 >= g_.n_layers) sc_->tp_win_armed = false;
+        use_win_out = true;
         return true;
     }
     const int kind = g_.compress_ratio[(size_t) il] ? 1 : 0;
-    return tp->arm_peers(il, T, q_, rope_[kind], err);
+    return tp->prepare_peers(il, T, q_, rope_[kind], err);
+}
+
+bool KernelOps::launch_tp_attn(int il, int T, bool use_win, std::string& err) {
+    TpAttn* tp = m_.tp_attn();
+    if (!tp || card_ != 0) return true;
+    if (use_win) {
+        if (il == 0) {
+            if (!tp->launch_window(T, err)) return false;
+            sc_->tp_win_armed = (g_.n_layers > 1);
+            return true;
+        }
+        if (il + 1 >= g_.n_layers) sc_->tp_win_armed = false;
+        return true;
+    }
+    return tp->launch_peers(il, T, err);
+}
+
+bool KernelOps::arm_tp_attn(int il, int T, std::string& err) {
+    bool use_win = false;
+    return prepare_tp_attn(il, T, use_win, err) && launch_tp_attn(il, T, use_win, err);
 }
 
 void KernelOps::abort_tp_attn() {

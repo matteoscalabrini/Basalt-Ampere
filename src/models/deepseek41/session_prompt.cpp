@@ -24,9 +24,15 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int prev_plan = reopen_plan_;
         const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more);
         reopen_plan_ = 0;
-        // a final short tail after a yield boundary runs decode windows on the whole tier
-        // instead of reopening a prompt workspace just for a handful of tokens
-        const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
+        // a final short tail after a yield boundary (or a short/medium prompt when wide decode windows are active
+        // and the prefill workspace would otherwise lend/evict and re-upload 2.5-3.0 GiB of hot LRU experts) runs
+        // decode windows on the warm VRAM tier instead of thrashing the tier
+        const int base_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
+        const int wide_w = std::min({kMaxWindow, m_.max_spec_window(), m_.batch_rows()});
+        const int step_tail = (dump_dir_.empty() && wide_w >= 24) ? std::max(base_tail, 1024)
+                            : (dump_dir_.empty() && wide_w >= 16) ? std::max(base_tail, 640)
+                            : (dump_dir_.empty() && wide_w >= 6)  ? std::max(base_tail, 192)
+                                                                  : base_tail;
         if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
             if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
             if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
@@ -313,6 +319,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
             return true;
         }
         prefill_.reset();
+        (void) cudaGetLastError();   // clear any OOM error from failed larger cap before trying cap/2
         if (!e.empty()) err = e;
     }
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
@@ -323,7 +330,7 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
+    return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (512ull << 20);
 }
 
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.

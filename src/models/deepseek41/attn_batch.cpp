@@ -117,10 +117,13 @@ public:
             ok = ok && alloc(&f.dev, z.fixed) && cudaMallocHost((void**) &f.host, z.fixed) == cudaSuccess;
         }
         if (ok) {
+            (void) cudaGetLastError();
             mmq::iota(ident_, (int64_t) S, nullptr);
             cudaDeviceSynchronize();
+        } else {
+            (void) cudaGetLastError();
+            err = "out of device memory for the batched attention";
         }
-        if (!ok) err = "out of device memory for the batched attention";
         return ok;
     }
 

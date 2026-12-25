@@ -14,14 +14,14 @@
 
 namespace basalt::models::deepseek41 {
 
-constexpr int kMaxT = 16;               ///< tokens per call (a session's own window; 16 lets suffix drafts verify wide matches)
+constexpr int kMaxT = 32;               ///< tokens per call (a session's own window; 32 matches DraftPolicy::kMaxT)
 constexpr int kMaxRows = 64;            ///< the widest batch window: the sessions' windows side by side, each of at most kMaxT
 /// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
 constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kMaxT, kMaxRows); }
 constexpr int kLatent = 512;            ///< KV latent width (K = V, one head); the last kRopeDim dims are rotated
 constexpr int kRopeDim = 64;
 constexpr int kWindow = 128;            ///< a query attends positions [max(0, p-127), p]
-constexpr int kWindowSlots = 144;       ///< ring capacity (window + kMaxT, rounded up); position p sits in slot p % kWindowSlots
+constexpr int kWindowSlots = 160;       ///< ring capacity (window + kMaxT, rounded up); position p sits in slot p % kWindowSlots
 constexpr int kIdxHeads = 32;
 constexpr int kIdxDim = 128;            ///< indexer key/query width; the last kRopeDim dims are rotated
 constexpr int kTopK = 512;              ///< selected compressed rows per query

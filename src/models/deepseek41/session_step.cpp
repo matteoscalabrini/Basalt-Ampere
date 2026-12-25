@@ -213,7 +213,15 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
 }
 
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
-    const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
+    if (skip_graph(T)) {
+        // Ungraphed path: attn_impl() handles prepare_tp_attn -> GPU0 enqueue -> launch_tp_attn directly.
+        if (!enqueue_head(il, pos, token, stream_, with_prev_tail, T)) {
+            ops_->abort_tp_attn();
+            return false;
+        }
+        return true;
+    }
+    const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kGraphMaxT : 0;
     cudaGraphExec_t& exec =
         head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
     if (!exec) {
@@ -229,6 +237,15 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
         }
         const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
         cudaGraphDestroy(g);
+        if (ci == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            no_graph_[(size_t) card_ * kGraphMaxT + (size_t) (T - 1)] = 1;
+            if (!enqueue_head(il, pos, token, stream_, with_prev_tail, T)) {
+                ops_->abort_tp_attn();
+                return false;
+            }
+            return true;
+        }
         if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
     }
     if (!ops_->arm_tp_attn(il, T, err_)) return false;

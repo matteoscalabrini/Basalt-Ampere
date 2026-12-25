@@ -164,8 +164,8 @@ bool Session::init_card(int card, std::string& err) {
             return false;
         }
     const size_t n = (size_t) g_.n_embd;
-    head_g_.assign((size_t) g_.n_layers * 2 * kMaxWindow * 2, nullptr);   // [lossy][T - 1][layer][with previous tail]
-    tail_g_.assign((size_t) g_.n_layers * kMaxWindow, nullptr);
+    head_g_.assign((size_t) g_.n_layers * 2 * kGraphMaxT * 2, nullptr);   // [lossy][T - 1][layer][with previous tail]
+    tail_g_.assign((size_t) g_.n_layers * kGraphMaxT, nullptr);
     constexpr int W = kMaxWindow;
     // the session's own rows that live with its conversation, in the card's region of it: the logits on the head card,
     // the drafter's feature rows on every card whose target layers tap them

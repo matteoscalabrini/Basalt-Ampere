@@ -113,7 +113,8 @@ public:
         // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
         // a token file drafts in its place
         if (!o.spec_given) {
-            o.spec = drafter ? (o.suffix_draft > 0 ? kMaxT : kDsparkBlock + 1) : (o.suffix_draft > 0 ? kMaxT : 0);
+            constexpr int kDefaultWideSpec = 16;
+            o.spec = drafter ? (o.suffix_draft > 0 ? kDefaultWideSpec : kDsparkBlock + 1) : (o.suffix_draft > 0 ? kDefaultWideSpec : 0);
             if (opened && !drafter)
                 basalt::log::info("basalt deepseek41", "no dspark/gguf section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
         }

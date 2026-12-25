@@ -139,9 +139,11 @@ bool PrefillFfnImpl::init(std::string& err) {
          cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&x_f16_ev_, cudaEventDisableTiming) == cudaSuccess;
     if (!ok) {
+        (void) cudaGetLastError();
         err = "out of memory for the prefill expert buffers";
         return false;
     }
+    (void) cudaGetLastError();
     mmq::iota(ident_, (int64_t) E, nullptr);
     cudaDeviceSynchronize();
     // every tile the products may pick, on each card that runs them: a tile's first launch in a long chunk would wait

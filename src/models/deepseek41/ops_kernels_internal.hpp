@@ -138,6 +138,7 @@ struct CardScratch {
     int pending_pump = 0;                            // deferred promotion pieces to pump during next layer's head_g_
     bool tp_win_armed = false;                       // true while TpAttn's 40-layer peer window graph is active
     uint32_t tp_win_seen[kMaxRows + 1] = {};         // window occurrences per row count (gate 40-layer capture for rare bs2 shapes)
+    uint8_t attn_warmed[kMaxRows + 1] = {};          // bitmask per R of warmed ungraphed GPU0 attention variants (bit0=uncomp, bit1=comp, bit2/3=batch)
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     ~CardScratch() {
@@ -263,6 +264,8 @@ public:
         return shared_impl(il, T, x, out, stream, err);
     }
     bool graph_capable() const override { return true; }
+    bool prepare_tp_attn(int il, int T, bool& use_win_out, std::string& err, bool force_single = false);
+    bool launch_tp_attn(int il, int T, bool use_win, std::string& err);
     bool arm_tp_attn(int il, int T, std::string& err) override;
     void abort_tp_attn() override;
     bool ensure_positions(int64_t positions, std::string& err) override;

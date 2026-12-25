@@ -129,7 +129,11 @@ public:
     uint64_t freed_gpu0_bytes() const { return freed_gpu0_bytes_; }
     uint64_t peer_weight_bytes() const { return peer_weight_bytes_; }
 
-    /// Captures (once per (il, R)) and launches each peer's attention CUDA graph on its dedicated peer stream.
+    /// Captures (once per (il, R)) each peer's single-layer attention CUDA graph while all peers are idle, without launching.
+    bool prepare_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& rope, std::string& err);
+    /// Launches the already-prepared single-layer attention CUDA graphs on all peers (pure cudaGraphLaunch).
+    bool launch_peers(int il, int R, std::string& err);
+    /// Convenience wrapper: prepare_peers + launch_peers.
     /// Must NOT be called while GPU 0's stream is capturing; for graphed decode call right before cudaGraphLaunch.
     bool arm_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& rope, std::string& err);
 
@@ -178,7 +182,14 @@ private:
     struct PeerGraphEntry {
         cudaGraphExec_t exec = nullptr;
         float* q_dst = nullptr;
+        uint64_t last_used = 0;
     };
+    static constexpr size_t kMaxSinglePeerRs = 2;   // cap single-layer peer_graphs_ to <=2 R values (~30 MiB/peer)
+    static constexpr size_t kMaxWinPeerRs = 10;     // cap 40-layer peer_win_graphs_ to <=10 R values (~150 MiB/peer)
+    uint64_t graph_tick_ = 0;
+    std::vector<uint64_t> single_r_tick_;           // [R] last_used tick if any layer of peer_graphs_[*][*, R] is live
+    void evict_single_r(int R);
+    void evict_win_r(int R);
     struct PrefillIdxSlot {
         int32_t* wo_ids = nullptr; // [G * kPrefillSub]
         int32_t* bounds = nullptr; // [G + 3]

@@ -164,71 +164,124 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         }
     }
     TpAttn* tp = card_ == 0 ? m_.tp_attn() : nullptr;
-    if (tp) {
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(ms, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
-            if (!arm_tp_attn(il, R, err)) return false;
-        }
-        tp->enqueue_qb_rank0(il, R, xq2_, qpos, rope_[kind], q_, stream);
-    } else {
-        q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
-    }
-    if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
-        return failed("attention branch");
     const int sel = ratio ? kTopK : 0;
-    if (n_segs == 1) {
-        const int32_t* dp = dpos(0);
-        MqaArgs a;
-        a.n_tokens = nr[0];
-        a.q = q_;
-        a.win = seg[0]->ring_[il];
-        a.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
-        a.win_cap = kWindowSlots;
-        a.win_start = dp + kMaxT;
-        a.win_n = dp + 2 * kMaxT;
-        if (ratio) {
-            a.comp = seg[0]->comp_kv_[kv_source(il)];
-            a.comp_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
-            a.sel = ids_;
-            a.n_sel = sel;
-            a.comp_limit = dp + 3 * kMaxT;
-        }
-        a.sinks = (const float*) sk->ptr;
-        a.pos = dp;
-        a.rope = rope_[kind];
-        a.xq_out = xq_;
-        sparse_mqa(a, mws_, stream);
-    } else {
-        MqaBatchArgs ba;
-        ba.n_rows = R;
-        ba.n_segs = n_segs;
-        ba.pos_stride = kMaxT;
-        ba.win_cap = kWindowSlots;
-        ba.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
-        ba.comp_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
-        ba.n_sel = sel;
-        ba.q = q_;
-        ba.sel = ratio ? ids_ : nullptr;
-        ba.sinks = (const float*) sk->ptr;
-        ba.qpos = qpos;
-        ba.rope = rope_[kind];
-        ba.xq_out = xq_;
-        const int kv_src = ratio ? kv_source(il) : -1;
-        for (int i = 0; i < n_segs; ++i) {
-            ba.seg[i].win = seg[i]->ring_[il];
-            ba.seg[i].comp = ratio ? seg[i]->comp_kv_[kv_src] : nullptr;
-            ba.seg[i].dpos = dpos(i);
-            for (int t = 0; t < nr[i]; ++t) {
-                ba.row_seg[row0[i] + t] = (uint8_t) i;
-                ba.row_local[row0[i] + t] = (uint8_t) t;
+    const auto launch_mqa = [&](void* s) {
+        if (n_segs == 1) {
+            const int32_t* dp = dpos(0);
+            MqaArgs a;
+            a.n_tokens = nr[0];
+            a.q = q_;
+            a.win = seg[0]->ring_[il];
+            a.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
+            a.win_cap = kWindowSlots;
+            a.win_start = dp + kMaxT;
+            a.win_n = dp + 2 * kMaxT;
+            if (ratio) {
+                a.comp = seg[0]->comp_kv_[kv_source(il)];
+                a.comp_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
+                a.sel = ids_;
+                a.n_sel = sel;
+                a.comp_limit = dp + 3 * kMaxT;
             }
+            a.sinks = (const float*) sk->ptr;
+            a.pos = dp;
+            a.rope = rope_[kind];
+            a.xq_out = xq_;
+            sparse_mqa(a, mws_, s);
+        } else {
+            MqaBatchArgs ba;
+            ba.n_rows = R;
+            ba.n_segs = n_segs;
+            ba.pos_stride = kMaxT;
+            ba.win_cap = kWindowSlots;
+            ba.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
+            ba.comp_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
+            ba.n_sel = sel;
+            ba.q = q_;
+            ba.sel = ratio ? ids_ : nullptr;
+            ba.sinks = (const float*) sk->ptr;
+            ba.qpos = qpos;
+            ba.rope = rope_[kind];
+            ba.xq_out = xq_;
+            const int kv_src = ratio ? kv_source(il) : -1;
+            for (int i = 0; i < n_segs; ++i) {
+                ba.seg[i].win = seg[i]->ring_[il];
+                ba.seg[i].comp = ratio ? seg[i]->comp_kv_[kv_src] : nullptr;
+                ba.seg[i].dpos = dpos(i);
+                for (int t = 0; t < nr[i]; ++t) {
+                    ba.row_seg[row0[i] + t] = (uint8_t) i;
+                    ba.row_local[row0[i] + t] = (uint8_t) t;
+                }
+            }
+            sparse_mqa_batch(ba, m_.max_spec_window(), mws_, s);
         }
-        sparse_mqa_batch(ba, m_.max_spec_window(), mws_, stream);
-    }
+    };
 
     if (tp) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const bool ungraphed =
+            (cudaStreamIsCapturing(ms, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone);
+        const uint8_t warm_bit = (uint8_t) (1u << ((ratio ? 1 : 0) | (n_segs > 1 ? 2 : 0)));
+        const uint8_t need_mask = (uint8_t) (n_segs > 1 ? 0x0Cu : 0x03u);
+        const bool need_warm = ungraphed && R >= 1 && R <= kMaxRows && (sc_->attn_warmed[R] & warm_bit) == 0 && !sc_->tp_win_armed;
+        if (need_warm) {
+            // First ungraphed execution of this (R, compress/batch) variant: warm GPU 0's CUDA modules via a
+            // throwaway 1-layer graph while all peers are idle, then arm peers, run the graph, sync, and destroy it.
+            // Zero permanent VRAM cost and guarantees no lazy module load ever collides with a spinning doorbell kernel.
+            (void) cudaStreamSynchronize(br_[0]);
+            if (compressing || indexing) (void) cudaStreamSynchronize(br_[1]);
+            (void) cudaStreamSynchronize(ms);
+            if (cudaStreamBeginCapture(ms, cudaStreamCaptureModeRelaxed) != cudaSuccess)
+                return failed("tp_attn warm capture begin");
+            tp->enqueue_qb_rank0(il, R, xq2_, qpos, rope_[kind], q_, stream);
+            launch_mqa(stream);
+            tp->enqueue_out_rank0(il, R, xq_, out, stream);
+            cudaGraph_t tg = nullptr;
+            const cudaError_t ce = cudaStreamEndCapture(ms, &tg);
+            if (ce != cudaSuccess) {
+                if (tg) cudaGraphDestroy(tg);
+                return failed("tp_attn warm capture end");
+            }
+            cudaGraphExec_t texec = nullptr;
+            const cudaError_t ci = cudaGraphInstantiateWithFlags(&texec, tg, 0);
+            cudaGraphDestroy(tg);
+            if (ci != cudaSuccess) return failed("tp_attn warm instantiate");
+            bool use_win = false;
+            if (!prepare_tp_attn(il, R, use_win, err, /*force_single=*/true) ||
+                !launch_tp_attn(il, R, use_win, err)) {
+                cudaGraphExecDestroy(texec);
+                return false;
+            }
+            const cudaError_t cl = cudaGraphLaunch(texec, ms);
+            const cudaError_t cs = (cl == cudaSuccess) ? cudaStreamSynchronize(ms) : cl;
+            cudaGraphExecDestroy(texec);
+            if (cs != cudaSuccess) {
+                abort_tp_attn();
+                return failed("tp_attn warm launch");
+            }
+            sc_->attn_warmed[R] |= warm_bit;
+            return true;
+        }
+        if (ungraphed) {
+            const bool force_single = (R >= 1 && R <= kMaxRows && (sc_->attn_warmed[R] & need_mask) != need_mask);
+            bool use_win = false;
+            if (!prepare_tp_attn(il, R, use_win, err, force_single) ||
+                !launch_tp_attn(il, R, use_win, err))
+                return false;
+        }
+        tp->enqueue_qb_rank0(il, R, xq2_, qpos, rope_[kind], q_, stream);
+        if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
+            return failed("attention branch");
+        launch_mqa(stream);
         tp->enqueue_out_rank0(il, R, xq_, out, stream);
-    } else {
+        return true;
+    }
+
+    q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+    if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
+        return failed("attention branch");
+    launch_mqa(stream);
+    {
         AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
         attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
     }

@@ -72,9 +72,14 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (n_peers > 0) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-        const bool can_win =
-            peer_win_graph && il == 0 && split_peers && all_p2p_signal && !per_expert && !layer_is_exl3(el) &&
-            (T <= m_.max_spec_window() || (T <= kMaxRows && sc_->tp_win_seen[T] >= 3u)) &&
+            const bool hot_small = T <= std::min(m_.max_spec_window(), 6);
+            const bool tp_aligned = (m_.tp_attn() && card_ == 0)
+                ? sc_->tp_win_armed
+                : ((hot_small && T <= kMaxRows && sc_->tp_win_seen[T] >= 2u) ||
+                   (!hot_small && T <= kMaxRows && sc_->tp_win_seen[T] >= 3u));
+            const bool can_win =
+                peer_win_graph && il == 0 && split_peers && all_p2p_signal && !per_expert && !layer_is_exl3(el) &&
+                tp_aligned &&
             platform::decode_bus_mode() == platform::DecodeBusMode::CpuOnly &&
             g_.n_layers > 1 && [&] {
                 for (int l = 1; l < g_.n_layers; ++l) {
@@ -549,8 +554,10 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (n_peers > 0) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+        const bool tp_aligned = (!m_.tp_attn() || card_ != 0 || sc_->tp_win_armed);
         const bool can_win =
             peer_win_graph && il == 0 && split_peers && all_p2p_signal && !per_expert && !layer_is_exl3(el) &&
+            tp_aligned &&
             platform::decode_bus_mode() == platform::DecodeBusMode::CpuOnly &&
             g_.n_layers > 1 && [&] {
                 for (int l = 1; l < g_.n_layers; ++l) {

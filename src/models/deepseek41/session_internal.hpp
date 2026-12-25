@@ -298,8 +298,9 @@ private:
     bool enqueue_tail(int il, int64_t pos, void* st, int T = 1);
 
     // Captures `body` once into a graph and launches it; later calls launch the instance.
+    // Falls back gracefully to direct stream execution if graph instantiation hits OOM.
     template <class F>
-    bool run_graph(cudaGraphExec_t& exec, F&& body) {
+    bool run_graph(cudaGraphExec_t& exec, int T, F&& body) {
         if (!exec) {
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
@@ -312,16 +313,26 @@ private:
             }
             const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
             cudaGraphDestroy(g);
+            if (ci == cudaErrorMemoryAllocation) {
+                (void) cudaGetLastError();
+                if (T >= 1 && T <= kGraphMaxT) no_graph_[(size_t) card_ * kGraphMaxT + (size_t) (T - 1)] = 1;
+                return body();
+            }
             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
 
+    static constexpr int kGraphMaxT = kDsparkBlock + 1;   ///< capture GPU 0 per-slot head/tail graphs only for hot DSpark sizes (1..6)
     int graph_row(int T) const { return T - 1; }
+    bool skip_graph(int T) const {
+        return T > kGraphMaxT || no_graph_[(size_t) card_ * kGraphMaxT + (size_t) (T - 1)] != 0;
+    }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
     bool run_tail(int il, int64_t pos, int T = 1) {
-        return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
+        if (skip_graph(T)) return enqueue_tail(il, pos, stream_, T);
+        return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], T, [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);
@@ -387,6 +398,7 @@ private:
     DsModel& m_;
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
+    std::array<uint8_t, 2 * kGraphMaxT> no_graph_{};   // [card * kGraphMaxT + (T - 1)]: fallback to ungraphed on OOM
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;
     struct DrawnPack {
