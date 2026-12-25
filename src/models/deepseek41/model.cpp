@@ -27,6 +27,7 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
+#include "models/deepseek41/tp_attn.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -110,7 +111,10 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     return true;
 }
 
+DsModel::DsModel() = default;
+
 DsModel::~DsModel() {
+    tp_attn_.reset();
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
@@ -126,11 +130,32 @@ DsModel::~DsModel() {
 }
 
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+    // Optional multi-GPU tensor-parallel dense attention (attn_q_b, attn_output_a, attn_output_b) sharded across
+    // 2 or 4 P2P-capable GPUs before the remaining dense tensors and expert tier size themselves.
+    std::vector<int> tp_devs;
+    if (TpAttn::want_tp(gpus_, pack_, cut_, tp_devs) > 1) {
+        auto tp = std::make_unique<TpAttn>();
+        if (!tp->init(pack_, embd_fd_, tp_devs, batch_rows(), plan, dev_, err)) return false;
+        std::string dev_list;
+        for (size_t i = 0; i < tp_devs.size(); ++i) {
+            if (i > 0) dev_list += ",";
+            dev_list += std::to_string(tp_devs[i]);
+        }
+        basalt::log::info("basalt deepseek41",
+                          "TP=%d dense attention on GPUs [%s]: freed %.2f GiB on GPU %d (%.2f GiB/peer)",
+                          tp->tp_n(), dev_list.c_str(),
+                          (double) tp->freed_gpu0_bytes() / (1024.0 * 1024.0 * 1024.0), tp_devs[0],
+                          (double) tp->peer_weight_bytes() / (1024.0 * 1024.0 * 1024.0));
+        tp_attn_ = std::move(tp);
+    }
+
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
+    for (const auto& [name, d] : dev_) total += d.bytes;
     const int dense_file = plan.file_fd(embd_fd_);
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
+        if (tp_attn_ && TpAttn::is_sharded_tensor(name)) continue;
         DevTensor d;
         d.type = t.type;
         d.bytes = t.bytes;

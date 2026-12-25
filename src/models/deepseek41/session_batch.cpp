@@ -83,6 +83,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     err_.clear();
     LossyWindow lossy(*this);
     if (batch_layers(v)) return true;
+    if (op_[0]) op_[0]->abort_tp_attn();
     err = err_.empty() ? "deepseek41: the batch window failed" : err_;
     return false;
 }

@@ -154,6 +154,13 @@ public:
     virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
+    /// Arms peer GPUs for graphed tensor-parallel attention right before launching the layer's head graph.
+    virtual bool arm_tp_attn(int layer, int n_tokens, std::string& err) {
+        (void) layer; (void) n_tokens; (void) err;
+        return true;
+    }
+    /// Signals abort and resynchronizes tensor-parallel attention peer streams after a launch error.
+    virtual void abort_tp_attn() {}
 };
 
 /// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers

@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels.cpp - KernelOps setup, cache save and restore, batch opening and position staging.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "models/deepseek41/tp_attn.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
 
@@ -237,6 +238,9 @@ bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_
 bool KernelOps::open_batch(int max_tokens, std::string& err) {
     core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
     batch_.reset();
+    if (TpAttn* tp = m_.tp_attn(); tp && card_ == 0) {
+        if (!tp->open_prefill(err)) return false;
+    }
     AttnCaches c;
     c.ring = &ring_;
     c.comp_kv = &comp_kv_;
@@ -248,12 +252,28 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[1] = freq_[1];
     c.rope = rope_;
     batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
-    return batch_ != nullptr;
+    if (!batch_) {
+        if (TpAttn* tp = m_.tp_attn(); tp && card_ == 0) tp->close_prefill();
+        return false;
+    }
+    return true;
 }
 
 void KernelOps::close_batch() {
     core::OnDevice here(dev_);
     batch_.reset();
+    if (TpAttn* tp = m_.tp_attn(); tp && card_ == 0) tp->close_prefill();
+}
+
+bool KernelOps::arm_tp_attn(int il, int T, std::string& err) {
+    TpAttn* tp = m_.tp_attn();
+    if (!tp || card_ != 0) return true;
+    const int kind = g_.compress_ratio[(size_t) il] ? 1 : 0;
+    return tp->arm_peers(il, T, q_, rope_[kind], err);
+}
+
+void KernelOps::abort_tp_attn() {
+    if (TpAttn* tp = m_.tp_attn(); tp && card_ == 0) tp->abort_and_sync();
 }
 
 bool KernelOps::batch_open(std::string& err) const {

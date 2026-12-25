@@ -15,6 +15,7 @@
 #include "models/deepseek41/attn_dense.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/tp_attn.hpp"
 
 #include <cuda_runtime.h>
 
@@ -238,14 +239,20 @@ private:
         if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
         gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
+        const RopeTable& rope = c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0];
+        if (TpAttn* tp = m_.tp_attn()) {
+            return tp->prefill_qb(il, S, qr_, d_pos_ + s0, rope, q_, stream, err);
+        }
         mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
         gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
-        rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
-                  false, stream);
+        rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, rope, false, stream);
         return true;
     }
 
     bool dense_out(int il, int S, float* out, void* stream, std::string& err) {
+        if (TpAttn* tp = m_.tp_attn()) {
+            return tp->prefill_out(il, S, attn_, out, stream, err);
+        }
         namespace mmq = basalt::prefill::mmq;
         const DevTensor *oa = m_.tensor(il, "attn_output_a.weight"), *ob = m_.tensor(il, "attn_output_b.weight");
         if (!oa || !ob) {

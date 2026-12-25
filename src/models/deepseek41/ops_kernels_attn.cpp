@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "models/deepseek41/tp_attn.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -162,7 +163,16 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
         }
     }
-    q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+    TpAttn* tp = card_ == 0 ? m_.tp_attn() : nullptr;
+    if (tp) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(ms, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+            if (!tp->arm_peers(il, R, q_, rope_[kind], err)) return false;
+        }
+        tp->enqueue_qb_rank0(il, R, xq2_, qpos, rope_[kind], q_, stream);
+    } else {
+        q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+    }
     if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
     const int sel = ratio ? kTopK : 0;
@@ -216,8 +226,12 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         sparse_mqa_batch(ba, m_.max_spec_window(), mws_, stream);
     }
 
-    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
+    if (tp) {
+        tp->enqueue_out_rank0(il, R, xq_, out, stream);
+    } else {
+        AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
+        attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
+    }
     return true;
 }
 

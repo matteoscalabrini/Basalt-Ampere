@@ -256,6 +256,8 @@ public:
         return shared_impl(il, T, x, out, stream, err);
     }
     bool graph_capable() const override { return true; }
+    bool arm_tp_attn(int il, int T, std::string& err) override;
+    void abort_tp_attn() override;
     bool ensure_positions(int64_t positions, std::string& err) override;
     bool kv_pool_short() const override { return pool_short_; }
 

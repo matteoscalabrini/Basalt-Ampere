@@ -210,8 +210,29 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
 
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
     const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
-    return run_graph(head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
-                     [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
+    cudaGraphExec_t& exec =
+        head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)];
+    if (!exec) {
+        if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
+            return fail("cannot begin a graph capture");
+        const bool ok = enqueue_head(il, pos, token, stream_, with_prev_tail, T);
+        cudaGraph_t g = nullptr;
+        const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
+        if (!ok || ce != cudaSuccess) {
+            if (g) cudaGraphDestroy(g);
+            return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
+        }
+        const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+        cudaGraphDestroy(g);
+        if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
+    }
+    if (!ops_->arm_tp_attn(il, T, err_)) return false;
+    const cudaError_t e = core::window_sync::timed_graph_launch(exec, stream_);
+    if (e != cudaSuccess) {
+        ops_->abort_tp_attn();
+        return fail(std::string("CUDA error: ") + cudaGetErrorString(e));
+    }
+    return true;
 }
 
 // Feeds a short prompt or tail through decode windows without lending the VRAM expert tier.
@@ -242,7 +263,10 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
         // Early reads and their deferred projection or deferred peer share may still be in flight.
         for (int c = 0; c < nc_; ++c) {
             ToCard there(*this, c);
-            if (op_[(size_t) c]) op_[(size_t) c]->end_window();
+            if (op_[(size_t) c]) {
+                op_[(size_t) c]->abort_tp_attn();
+                op_[(size_t) c]->end_window();
+            }
             (void) cudaStreamSynchronize(stream_);
             (void) cudaStreamSynchronize(mix_st_);
             (void) cudaStreamSynchronize(eng_st_);
