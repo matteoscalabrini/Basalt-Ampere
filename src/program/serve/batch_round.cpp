@@ -261,6 +261,20 @@ bool Runtime::batch_round() {
                 const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
                 double all = 1.0;
                 for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+                if (sl.sfx && most >= 2) {
+                    int32_t sbuf[basalt::spec::DraftPolicy::kMaxT];
+                    const int sk = sl.sfx->propose(most - 1, sbuf);
+                    const int sm = sl.sfx->last_match();
+                    if (sk > (int) joint[(size_t) i].size() &&
+                        (sl.n_dr == 0 || sbuf[0] == sl.dr[0] || sm >= basalt::spec::SuffixDrafter::LONG_ORDER)) {
+                        const double q = bpolicy->lookup_rate(sm);
+                        std::vector<double> sj;
+                        sj.reserve((size_t) sk);
+                        double sall = 1.0;
+                        for (int k = 0; k < sk; ++k) sj.push_back(sall *= q);
+                        joint[(size_t) i] = std::move(sj);
+                    }
+                }
             }
             const std::vector<int> share = dcost.shares(joint, most, cap);
             per_slot_cap = most;

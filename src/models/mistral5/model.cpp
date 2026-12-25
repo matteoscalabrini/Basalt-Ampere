@@ -417,7 +417,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
     if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
     slots_ = std::max(1, req.sessions);
-    batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
+    const int win_cap = req.spec >= 2 ? std::clamp(req.spec, drafts_ + 1, kRows) : std::max(1, drafts_ + 1);
+    batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, win_cap, kPeerRows)) : 0;
     // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
     // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
     // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:

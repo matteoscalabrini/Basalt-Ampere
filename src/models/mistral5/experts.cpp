@@ -40,6 +40,7 @@ struct TierExperts::Impl {
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by a second card
     std::vector<int8_t> peer_card;       // [layer * n_expert + e] that card's index in the tier's peers (-1: none)
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
+    std::vector<int32_t> numa_slot;      // [layer * n_expert + e] NUMA shadow slot of an expert in RAM (-1: none)
     bool tables = false;
     // the tier's own tables as the last rebuild read them. The places an expert has change in them, except the card slots'
     // addresses, which change only where slots are lent or taken back, and the code that does that rebuilds (prompt_begin)
@@ -145,10 +146,13 @@ struct TierExperts::Impl {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
             int& j = job_of[(size_t) e];
+            const bool first_chunk = (j < 0);
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
                 jobs[(size_t) j] = cpu::ExpertJobMulti{};
                 jobs[(size_t) j].blob = blob[base + e];
+                const int32_t nslot = numa_slot[base + e];
+                if (nslot >= 0) tier->fill_numa_job_slot(layer, nslot, jobs[(size_t) j], first_chunk);
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
             job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
@@ -243,6 +247,7 @@ struct TierExperts::Impl {
                 changed = changed || h_tab[tab_n() + base + e] != r;
                 h_tab[tab_n() + base + e] = r;
                 blob[base + e] = hb;
+                numa_slot[base + e] = hb ? tier->numa_slot(l, e) : -1;
             }
         }
         if (pd && !pd->push(stream, stream == nullptr, err)) return false;
@@ -357,6 +362,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.peer_card.assign(tab_n, -1);
     p.peer_ran.assign(tier.peers().size(), 0);
     p.blob.assign(tab_n, nullptr);
+    p.numa_slot.assign(tab_n, -1);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);

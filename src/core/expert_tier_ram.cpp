@@ -400,6 +400,19 @@ uint8_t* ExpertTier::numa_dirty_ptr(int layer, int32_t slot) {
     return numa_dirty_[idx] ? &numa_dirty_[idx] : nullptr;
 }
 
+int32_t ExpertTier::numa_slot(int layer, int expert) const {
+    if (numa_G_ <= 0 || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return -1;
+    const int32_t slot = ram_idx_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    return (slot >= 0 && slot < numa_slots_) ? slot : -1;
+}
+
+void ExpertTier::fill_numa_job_slot(int layer, int32_t slot, kernels::cpu::ExpertJobMulti& job, bool allow_dirty) {
+    if (numa_G_ <= 0 || layer < 0 || layer >= n_layers_ || slot < 0 || slot >= numa_slots_) return;
+    const size_t off = ((size_t) layer * (size_t) numa_slots_ + (size_t) slot) * numa_shard_stride_;
+    for (int g = 0; g < numa_G_; ++g) job.numa_blobs[g] = numa_arenas_[g] + off;
+    if (allow_dirty) job.numa_dirty = numa_dirty_ptr(layer, slot);
+}
+
 // Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
 // are placed so it never evicts a permanent slot per layer. Before the first prompt loads prefill/cuBLAS modules,
 // keeps free_floor_ + 192 MiB untouched; after reclaim() (modules already resident), keeps free_floor_ + 64 MiB.
@@ -858,7 +871,8 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
         const char* env = std::getenv("BASALT_PEER_ADMIT_MARGIN");
         return env && env[0] ? std::atoi(env) : -1;
     }();
-    const int margin = peer_admit_margin >= 0 ? peer_admit_margin : s_.admit_margin;
+    const int default_margin = peers_.size() >= 2 ? std::max(s_.admit_margin, 3) : s_.admit_margin;
+    const int margin = peer_admit_margin >= 0 ? peer_admit_margin : default_margin;
     if (margin > 0 && !looks_.empty() && (int) looks_[base + e] < (int) best_looks + margin)
         return false;
     const int32_t place = spare_[(size_t) layer];

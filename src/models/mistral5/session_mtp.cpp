@@ -67,8 +67,18 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
         const Mx8& head = m_.draft_head();
-        mx8(w, head, w.hn, rows, b.logits);
         float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
+        if (m_.draft_map() && m_.head_screen()) {
+            // Works on all GPUs (including Ampere sm_86 without thread-block clusters) via the 2-bit draft head screen.
+            bk::native_quantize_q8_1(w.hn, w.xq, E, rows, stream_);
+            const size_t q8_row_bytes = bk::native_q8_1_bytes(E, 1);
+            for (int r = 0; r < rows; ++r) {
+                bk::mx_screen_top1(m_.head_screen(), head.w, static_cast<const uint8_t*>(w.xq) + (size_t) r * q8_row_bytes,
+                                   E, head.rows, m_.draft_map(), b.draft.screen, pick + r, lp + r, nullptr, stream_);
+            }
+            continue;
+        }
+        mx8(w, head, w.hn, rows, b.logits);
         if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
             continue;
         if (m_.draft_map()) throw std::runtime_error("the draft head's pick needs thread-block clusters");

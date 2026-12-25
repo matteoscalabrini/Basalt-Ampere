@@ -82,8 +82,8 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
-        // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
-        if (!o.spec_given) o.spec = 4;
+        // the MTP block drafts its depth of tokens after the anchor, and suffix lookup can fill up to kRows unless --spec caps it
+        if (!o.spec_given) o.spec = o.suffix_draft > 0 ? kRows : 4;
         return std::nullopt;
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.
