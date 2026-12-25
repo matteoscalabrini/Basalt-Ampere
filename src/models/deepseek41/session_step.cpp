@@ -236,12 +236,12 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
 }
 
 // Feeds a short prompt or tail through decode windows without lending the VRAM expert tier.
-// Uses kMaxWindow-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
+// Uses max_spec_window()-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
 bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                         const std::function<bool()>& stop, std::string& err) {
     const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
                          (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
-    const int wmax = can_win ? kMaxWindow : 1;
+    const int wmax = can_win ? std::min({kMaxWindow, m_.max_spec_window(), m_.batch_rows()}) : 1;
     for (int i = 0; i < n;) {
         const int w = std::min(wmax, n - i);
         if (!step(tokens + i, w, pos + i, false, nullptr, nullptr, err)) return false;
