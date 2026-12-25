@@ -20,9 +20,11 @@ struct Ds41Timing {
     uint64_t sum_peer_exp = 0;
     uint64_t sum_cpu_exp = 0;
     uint64_t sum_max_peer_card = 0;
+    uint64_t pmove_syncs = 0;
 
     double us_setup = 0;
     double us_head_launch = 0;
+    double us_arm_pump = 0;
     double us_peer_arm = 0;
     double us_await_ids = 0;
     double us_lookup_raise = 0;
@@ -54,9 +56,10 @@ struct Ds41Timing {
         const double w = (double) windows;
         const double l = layers ? (double) layers : 1.0;
         basalt::log::info("basalt ds41-prof",
-            "win=%llu avgT=%.2f total=%.2fms | setup=%.2f head_ln=%.2f arm=%.2f await_ids=%.2f lk_raise=%.2f gpu_ln=%.2f cpu_join=%.2f peer_fin=%.2f pump=%.2f ftail=%.2f lm_head=%.2f",
+            "win=%llu avgT=%.2f total=%.2fms | setup=%.2f head_ln=%.2f arm_pump=%.2f arm=%.2f(pm=%llu) await_ids=%.2f lk_raise=%.2f gpu_ln=%.2f cpu_join=%.2f peer_fin=%.2f pump=%.2f ftail=%.2f lm_head=%.2f",
             (unsigned long long) windows, (double) tokens / w, us_window_total / (w * 1000.0),
-            us_setup / (w * 1000.0), us_head_launch / (w * 1000.0), us_peer_arm / (w * 1000.0),
+            us_setup / (w * 1000.0), us_head_launch / (w * 1000.0), us_arm_pump / (w * 1000.0),
+            us_peer_arm / (w * 1000.0), (unsigned long long) pmove_syncs,
             us_await_ids / (w * 1000.0), us_lookup_raise / (w * 1000.0), us_gpu_launch / (w * 1000.0),
             us_cpu_join / (w * 1000.0), us_peer_finish / (w * 1000.0), us_pump_tail / (w * 1000.0),
             us_final_tail / (w * 1000.0), us_lm_head / (w * 1000.0));

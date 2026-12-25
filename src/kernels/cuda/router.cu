@@ -498,6 +498,7 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
         auto kernel = router_logits_kernel<W>;
         if constexpr (std::is_same_v<W, uint16_t>) {
             if (xreg3) kernel = router_logits_kernel<W, 3>;
+            else if (xreg5) kernel = router_logits_kernel<W, 5>;
         }
         launch_pdl(kernel, dim3(a.n_expert, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
                    x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);

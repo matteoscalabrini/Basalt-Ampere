@@ -64,6 +64,38 @@ copy_q_local_kernel(const float4* __restrict__ src, float4* __restrict__ dst, in
     }
 }
 
+__device__ __forceinline__ void rotate_pair_tp(float& x0, float& x1, float pos, float step, float mscale, bool inverse) {
+    float s, c;
+    sincosf(pos * step, &s, &c);
+    c *= mscale;
+    s *= mscale;
+    if (inverse) s = -s;
+    const float a = x0 * c - x1 * s;
+    const float b = x0 * s + x1 * c;
+    x0 = a;
+    x1 = b;
+}
+
+// One 128-thread block per (token, local head): 128 float4s = 512 floats = one full head.
+// Threads 0..111 copy dims 0..447 untouched; threads 112..127 rotate dims 448..511 (32 interleaved pairs)
+// with the exact same arithmetic as rope_rows_kernel, then write coalesced float4s directly to GPU 0.
+__global__ void __launch_bounds__(128)
+rope_and_copy_q_local_kernel(const float4* __restrict__ src, float4* __restrict__ dst, const int32_t* __restrict__ pos,
+                             RopeTable rope, int heads_per_rank, int head0, bool inverse) {
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int t = row / heads_per_rank;
+    const int h = row - t * heads_per_rank;
+    float4 v = src[row * 128 + tid];
+    if (tid >= 112) {
+        const float pf = (float) pos[t];
+        const int p0 = (tid - 112) * 2;
+        rotate_pair_tp(v.x, v.y, pf, rope.step[p0], rope.mscale, inverse);
+        rotate_pair_tp(v.z, v.w, pf, rope.step[p0 + 1], rope.mscale, inverse);
+    }
+    dst[(t * kAttnHeads + head0 + h) * 128 + tid] = v;
+}
+
 __global__ void __launch_bounds__(256)
 copy_1d_f4_kernel(const float4* __restrict__ src, float4* __restrict__ dst, int64_t n4) {
     const int64_t stride = (int64_t) gridDim.x * (int64_t) blockDim.x;
@@ -190,6 +222,15 @@ void copy_q_local(const float* src_q_local, float* dst_q, int R, int heads_per_r
     copy_q_local_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
         reinterpret_cast<const float4*>(src_q_local), reinterpret_cast<float4*>(dst_q), total_f4, cols4,
         head0 * (kAttnHeadDim / 4));
+}
+
+void rope_and_copy_q_local(const float* src_q_local, float* dst_q, const int32_t* pos, const RopeTable& rope,
+                           int R, int heads_per_rank, int head0, void* stream) {
+    const int n_rows = R * heads_per_rank;
+    if (n_rows <= 0) return;
+    rope_and_copy_q_local_kernel<<<(unsigned) n_rows, 128, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const float4*>(src_q_local), reinterpret_cast<float4*>(dst_q), pos, rope,
+        heads_per_rank, head0, false);
 }
 
 void copy_1d_f4(const float* src, float* dst, int64_t n_elems, void* stream) {

@@ -86,8 +86,7 @@ constexpr int kMxfp4 = 39;
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
-    const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-    return widen ? t.bytes * 2 : t.bytes;
+    return t.bytes;
 }
 
 bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
@@ -160,13 +159,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // the router reads its gate as F32; BF16 widens exactly (the compressor and indexer kernels read BF16)
-        const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-        if (widen) {
-            d.type = 0;
-            d.bytes = t.bytes * 2;
-        }
-        // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
+        // router_bf16 reads BF16 ffn_gate_inp.weight directly (bitwise exact to widened F32, halving VRAM and bandwidth)
         const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         core::OnDevice here(d.device);
@@ -180,7 +173,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;
-        it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
+        it.conv = core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
@@ -910,10 +903,10 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         b.allow_partial_gpu = peer_tier;
         b.free_bytes = free_b;
         b.free_floor = t ? t->free_floor() : ((uint64_t) tiers_.vram_reserve_mib << 20);
-        // On multi-GPU peer tiers, GPU 0 slots are lendable to elastic KV/prefill growth; keep full module room plus
-        // 384 MiB of KV headroom beside free_floor while placing the 197 MiB proxy into already-unused post-tier VRAM.
+        // On multi-GPU peer tiers, GPU 0 slots are lendable to elastic KV/prefill growth; keep 256 MiB beside
+        // free_floor while placing the 197 MiB proxy into already-unused post-tier VRAM (still leaving ~675 MiB free).
         if (peer_tier && !b.all_experts_on_gpu && !b.explicit_tier_cap) {
-            b.headroom_bytes = tr.modules + (384ull << 20);
+            b.headroom_bytes = 256ull << 20;
         } else {
             b.headroom_bytes = tr.copies > kv_credit ? tr.copies - kv_credit : 0;
         }

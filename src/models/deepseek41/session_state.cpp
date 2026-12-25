@@ -1,5 +1,6 @@
 // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
 #include "models/deepseek41/session_internal.hpp"
+#include <cmath>
 
 namespace basalt::models::deepseek41 {
 
@@ -95,7 +96,14 @@ double Session::off_card_expert_share() const {
     int64_t on_card = 0;
     for (const core::ExpertTier* t : tiers())
         if (t != nullptr) on_card += t->gpu_slots();
-    return std::clamp((double) (total - on_card) / (double) total, 0.0, 1.0);
+    const double raw_off = std::clamp((double) (total - on_card) / (double) total, 0.0, 1.0);
+    // For high-expert-count Zipf-skewed MoEs (e.g. 384 experts with ranked+LRU multi-GPU peer residency), holding
+    // ~35% of experts across GPU 0 + peers serves ~87% of routed accesses without touching CPU RAM. Use a smooth
+    // power law that keeps single-GPU rigs (raw_off >= 0.85 -> share >= 0.48 -> DraftPolicy w=1.0) unchanged while
+    // giving multi-GPU peer rigs a realistic initial row-cost slope so DraftPolicy explores wider verify windows.
+    if (g_.n_expert >= 128 && raw_off > 0.0 && raw_off < 1.0)
+        return std::clamp(std::pow(raw_off, 4.5), 0.0, 1.0);
+    return raw_off;
 }
 
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {

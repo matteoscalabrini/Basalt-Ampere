@@ -48,19 +48,34 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     // Flush the primary stream first so any deferred peer wait overlaps the already-queued head graph of this layer.
     if (n_peers > 0) (void) cudaStreamQuery(st);
-    if (tier_->has_peer_moves()) {
-        for (int c = 0; c < n_peers; ++c)
-            if (!active_peers[c]->prepare_for_copy_pump(err)) return false;
+    const uint32_t pmove_mask = split_peers ? tier_->peer_move_mask() : (tier_->has_peer_moves() ? 1u : 0u);
+    if (pmove_mask != 0u) {
+        for (int c = 0; c < n_peers; ++c) {
+            // Pure-P2P peers run zero cudaMemcpyAsync on stream_ (pure SM kernels), and refill_ runs on an
+            // independent non-blocking DMA stream ordered via gap_ev_ and read_until(in_mark) targeting only cold
+            // victim slots (stamp != tick_) untouched by stream_ until land(layer). Skip host stream syncs!
+            const bool p2p_pure = all_p2p_signal && active_peers[c]->p2p_pushed_q8();
+            if (!p2p_pure && (pmove_mask & (1u << c)) != 0u) {
+                if (do_prof) ++prof.pmove_syncs;
+                if (!active_peers[c]->prepare_for_copy_pump(err)) return false;
+            }
+        }
     }
     const int deferred_pieces = sc_->pending_pump;
     sc_->pending_pump = 0;
     tier_->pump(tl, deferred_pieces);   // issue previous layer's promotions + retire finished promotions while head_g_ runs
+    if (do_prof) { prof.us_arm_pump += Ds41Timing::since_us(tp0); tp0 = Ds41Timing::Clock::now(); }
+    static const bool peer_win_graph = [] {
+        const char* e = std::getenv("BASALT_PEER_WIN_GRAPH");
+        return !e || e[0] != '0';
+    }();
     if (n_peers > 0) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
         const bool can_win =
-            il == 0 && split_peers && all_p2p_signal && !per_expert && !layer_is_exl3(el) &&
-            !tier_->has_peer_moves() && platform::decode_bus_mode() == platform::DecodeBusMode::CpuOnly &&
+            peer_win_graph && il == 0 && split_peers && all_p2p_signal && !per_expert && !layer_is_exl3(el) &&
+            (T <= m_.max_spec_window() || (T <= kMaxRows && sc_->tp_win_seen[T] >= 3u)) &&
+            platform::decode_bus_mode() == platform::DecodeBusMode::CpuOnly &&
             g_.n_layers > 1 && [&] {
                 for (int l = 1; l < g_.n_layers; ++l) {
                     const ExpertLayer& o = m_.pack().experts[(size_t) l];
@@ -70,9 +85,11 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
                 return true;
             }();
         for (int c = 0; c < n_peers; ++c) {
+            const bool p2p_pure = all_p2p_signal && active_peers[c]->p2p_pushed_q8();
+            const bool has_pm = !p2p_pure && ((pmove_mask & (1u << c)) != 0u);
             if (il > 0 && active_peers[c]->window_armed()) {
                 active_peers[c]->arm_window_next();
-            } else if (can_win) {
+            } else if (can_win && !has_pm) {
                 if (!active_peers[c]->arm_window(limited, h_x_, T, K, core::policy::peer_groups(T), g_.n_layers, err))
                     return false;
             } else {
@@ -515,19 +532,26 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         all_p2p_signal = all_p2p_signal && active_peers[c]->p2p_signal();
     }
     if (n_peers > 0) (void) cudaStreamQuery(st);
-    if (tier_->has_peer_moves()) {
-        for (int c = 0; c < n_peers; ++c)
-            if (!active_peers[c]->prepare_for_copy_pump(err)) return false;
+    const uint32_t pmove_mask = split_peers ? tier_->peer_move_mask() : (tier_->has_peer_moves() ? 1u : 0u);
+    if (pmove_mask != 0u) {
+        for (int c = 0; c < n_peers; ++c) {
+            const bool p2p_pure = all_p2p_signal && active_peers[c]->p2p_pushed_q8();
+            if (!p2p_pure && (pmove_mask & (1u << c)) != 0u && !active_peers[c]->prepare_for_copy_pump(err)) return false;
+        }
     }
     const int deferred_pieces = sc_->pending_pump;
     sc_->pending_pump = 0;
     tier_->pump(tl, deferred_pieces);
+    static const bool peer_win_graph = [] {
+        const char* e = std::getenv("BASALT_PEER_WIN_GRAPH");
+        return !e || e[0] != '0';
+    }();
     if (n_peers > 0) {
         kernels::NativeExpertLayout limited = L;
         limited.swiglu_limit = g_.clamp_exp[(size_t) il];
         const bool can_win =
-            il == 0 && split_peers && all_p2p_signal && !per_expert && !layer_is_exl3(el) &&
-            !tier_->has_peer_moves() && platform::decode_bus_mode() == platform::DecodeBusMode::CpuOnly &&
+            peer_win_graph && il == 0 && split_peers && all_p2p_signal && !per_expert && !layer_is_exl3(el) &&
+            platform::decode_bus_mode() == platform::DecodeBusMode::CpuOnly &&
             g_.n_layers > 1 && [&] {
                 for (int l = 1; l < g_.n_layers; ++l) {
                     const ExpertLayer& o = m_.pack().experts[(size_t) l];
@@ -537,9 +561,11 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                 return true;
             }();
         for (int c = 0; c < n_peers; ++c) {
+            const bool p2p_pure = all_p2p_signal && active_peers[c]->p2p_pushed_q8();
+            const bool has_pm = !p2p_pure && ((pmove_mask & (1u << c)) != 0u);
             if (il > 0 && active_peers[c]->window_armed()) {
                 active_peers[c]->arm_window_next();
-            } else if (can_win) {
+            } else if (can_win && !has_pm) {
                 if (!active_peers[c]->arm_window(limited, h_x_, 1, K, core::policy::peer_groups(1), g_.n_layers, err))
                     return false;
             } else {

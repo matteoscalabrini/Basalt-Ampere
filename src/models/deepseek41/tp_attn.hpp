@@ -61,6 +61,12 @@ void wait_next_word(const uint32_t* d_go, uint32_t* d_seen, const uint32_t* d_ab
 /// using coalesced float4 stores (local on rank 0, posted P2P writes on peers).
 void copy_q_local(const float* src_q_local, float* dst_q, int R, int heads_per_rank, int head0, void* stream);
 
+/// Fused RoPE (last 64 dims of each 512-dim head) + coalesced float4 copy from local [R][heads_per_rank * 512]
+/// into [R][64 * 512] dst at head offset head0 (local on rank 0, posted P2P writes on peers). Bitwise exact to
+/// rope_rows + copy_q_local while saving one kernel launch and one full-tensor read/write per layer.
+void rope_and_copy_q_local(const float* src_q_local, float* dst_q, const int32_t* pos, const RopeTable& rope,
+                           int R, int heads_per_rank, int head0, void* stream);
+
 /// Copies n_elems floats (multiple of 4, 16-byte aligned) using coalesced float4 stores (posted P2P writes on peers).
 void copy_1d_f4(const float* src, float* dst, int64_t n_elems, void* stream);
 

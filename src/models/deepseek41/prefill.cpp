@@ -852,7 +852,10 @@ private:
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
-                if (Tf >= 256 && n % 32 == 0) {
+                const DevTensor* gw = m_.tensor(il, "ffn_gate_inp.weight");
+                if (gw && gw->type == 30) {
+                    kernels::router_bf16(nx, (const uint16_t*) gw->ptr, bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
+                } else if (Tf >= 256 && n % 32 == 0) {
                     kernels::f32_rows_dot(nx, wf(il, "ffn_gate_inp.weight"), cd.rlogits, Tf, g_.n_expert, (int64_t) n, st);
                     router_select(cd.rlogits, bias, Tf, ra, cd.ids, cd.rw, st);
                 } else {

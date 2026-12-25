@@ -367,6 +367,12 @@ public:
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
     /// Whether any peer home-exchange copy is pending in the tier's move queue.
     bool has_peer_moves() const { return !peer_moves_.empty(); }
+    uint32_t peer_move_mask() const {
+        uint32_t m = 0;
+        for (const PeerMove& mv : peer_moves_)
+            if (mv.card >= 0 && mv.card < 32) m |= (1u << mv.card);
+        return m;
+    }
     /// Index into `peers()` for `layer`, or -1 without peers.
     int peer_card_index(int layer) const {
         return (peers_.empty() || layer < 0 || layer >= (int) layer_card_.size()) ? -1 : layer_card_[(size_t) layer];

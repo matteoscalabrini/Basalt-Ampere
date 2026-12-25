@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <string>
@@ -831,7 +832,11 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || peer_card_index(layer) < 0 || spare_[(size_t) layer] < 0) return false;
+    static const bool freeze_peer_moves = [] {
+        const char* env = std::getenv("BASALT_PEER_MOVE_FREEZE");
+        return env && env[0] == '1';
+    }();
+    if (freeze_peer_moves || homes_.peer == 0 || peer_card_index(layer) < 0 || spare_[(size_t) layer] < 0) return false;
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
     const int32_t slot = oldest_peer_slot(layer, oldest, best_looks);
@@ -849,7 +854,12 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     if (!core::policy::prefer_peer_promotion(oldest, on_main, has_main, main_gbps, peer_gbps, em, ep, uniform))
         return false;
     const size_t base = (size_t) layer * n_expert_;
-    if (s_.admit_margin > 0 && !looks_.empty() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
+    static const int peer_admit_margin = [] {
+        const char* env = std::getenv("BASALT_PEER_ADMIT_MARGIN");
+        return env && env[0] ? std::atoi(env) : -1;
+    }();
+    const int margin = peer_admit_margin >= 0 ? peer_admit_margin : s_.admit_margin;
+    if (margin > 0 && !looks_.empty() && (int) looks_[base + e] < (int) best_looks + margin)
         return false;
     const int32_t place = spare_[(size_t) layer];
     spare_[(size_t) layer] = -1;
@@ -869,7 +879,11 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
 }
 
 void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
-    if (s_.diag_tier_frozen || peers_.empty() || homes_.peer == 0 || homes_.main != 0 || homes_.file != 0) return;
+    static const bool freeze_peer_moves = [] {
+        const char* env = std::getenv("BASALT_PEER_MOVE_FREEZE");
+        return env && env[0] == '1';
+    }();
+    if (freeze_peer_moves || s_.diag_tier_frozen || peers_.empty() || homes_.peer == 0 || homes_.main != 0 || homes_.file != 0) return;
     if (peer_card_index(layer) < 0 || has_per_expert(layer) || !cuda_pinned(layer) || spare_[(size_t) layer] < 0) return;
     const uint32_t obs = ema_obs_[(size_t) layer];
     if (obs < 8u || (obs & 3u) != 0u) return;

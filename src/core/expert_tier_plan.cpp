@@ -593,10 +593,10 @@ bool ExpertTier::plan_ext(std::string& err) {
         ext_n_ = 0;
     } else {
         // On a VMM-segmented copies-only peer tier, ext_ shrinks cleanly on demand before any prompt or KV growth;
-        // keeping 640 MiB + modules_ free leaves room for bf16_vhead + elastic KV growth while putting idle VRAM into
-        // hot primary LRU slots.
+        // keeping modules_ + free_floor_ (~700 MiB) free leaves room for bf16_vhead + CUDA graphs + elastic KV growth
+        // while putting idle VRAM into hot primary LRU slots.
         const uint64_t ext_keep =
-            (homes_.main == 0 && partial_lend() && !peers_.empty()) ? std::min<uint64_t>(reserve_, 640ull << 20) : reserve_;
+            (homes_.main == 0 && partial_lend() && !peers_.empty()) ? 0ull : reserve_;
         const int64_t uniform_ext =
             core::policy::grow_slots(free_b, ext_keep + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;

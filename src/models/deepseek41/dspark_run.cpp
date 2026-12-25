@@ -49,10 +49,11 @@ void DsparkDrafter::Impl::run_body() {
         a.sinks = s.sinks;
         a.pos = dpos;
         a.rope = rope;
-        a.out = attn;
+        a.out = nullptr;
+        a.xq_out = xq;
         sparse_mqa(a, mws, st);
         AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
-        attn_out(attn, ow, kT, xq, oa, attn_o, st);
+        attn_out_q8(xq, ow, kT, xq, oa, attn_o, st);
         hc_post(attn_o, x, coef_a, kHcCoef, kT, kN, x2, st);
 
         after(st, br_st, ev_br[0]);
@@ -73,8 +74,7 @@ void DsparkDrafter::Impl::run_body() {
             kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, kT, br_st);
             kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, kT, br_st);
         }
-        kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, 1, kT * kFF, kT * kFF, br_st);
-        kernels::native_quantize_q8_1(sh_h, sh_q2, kFF, kT, br_st);
+        kernels::swiglu_clamped_q8_1(sh_g, sh_u, 10.f, sh_q2, (int64_t) kT * kFF, br_st);
         kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
         after(br_st, st, ev_br[1]);
         dspark_moe_combine(moe_d, rw, sh_out, kT, kUsed, kN, ffn_sum, st);
@@ -166,7 +166,7 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     ra.k = kUsed;
     ra.weight_scale = 1.5f;
     AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
-    attn_out(attn, ow, rows, xq, oa, attn_o, st);
+    attn_out_q8(xq, ow, rows, xq, oa, attn_o, st);
     hc_post(attn_o, x, coef_a, kHcCoef, rows, kN, x2, st);
 
     after(st, br_st, ev_br[0]);
@@ -186,8 +186,7 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
         kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, rows, br_st);
         kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, rows, br_st);
     }
-    kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, 1, rows * kFF, rows * kFF, br_st);
-    kernels::native_quantize_q8_1(sh_h, sh_q2, kFF, rows, br_st);
+    kernels::swiglu_clamped_q8_1(sh_g, sh_u, 10.f, sh_q2, (int64_t) rows * kFF, br_st);
     kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, rows, br_st);
     after(br_st, st, ev_br[1]);
     dspark_moe_combine(moe_d, rw, sh_out, rows, kUsed, kN, ffn_sum, st);
@@ -226,7 +225,8 @@ void DsparkDrafter::Impl::run_mqa_batch(int S, int l, const DsparkBatchItem* ite
     a.sinks = stage[l].sinks;
     a.qpos = dpos_b;
     a.rope = rope;
-    a.out = attn;
+    a.out = nullptr;
+    a.xq_out = xq;
     for (int s = 0; s < S; ++s) {
         a.seg[s].win = ring_of(items[s].window, l);
         a.seg[s].comp = blockkv + (size_t) s * kT * kLatent;

@@ -178,7 +178,11 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
     ops_->stage_rows(T, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
-    router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    const DevTensor* gw = m_.tensor(il, "ffn_gate_inp.weight");
+    if (gw && gw->type == 30)
+        kernels::router_bf16(normed_, (const uint16_t*) gw->ptr, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    else
+        router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                  lossy_->route_counts(), st);
@@ -533,7 +537,6 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
         head_vstate_.record(false, T);
     }
-    for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     if (T > 1) {
         if (draw_kernel_) {
             if (sampling_.n_drawn > 0)
@@ -544,6 +547,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         }
         DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
         if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        (void) cudaStreamQuery(stream_);
+        for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         DS_CUDA(core::window_sync::host_sync(stream_));
         if (do_prof) {
             prof.us_lm_head += Ds41Timing::since_us(stage_t0);
@@ -564,6 +569,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     if (logits_out)
         DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+    (void) cudaStreamQuery(stream_);
+    for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     DS_CUDA(core::window_sync::host_sync(stream_));
     if (do_prof) {
         prof.us_lm_head += Ds41Timing::since_us(stage_t0);

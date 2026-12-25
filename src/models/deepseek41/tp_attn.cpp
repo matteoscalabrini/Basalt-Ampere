@@ -434,23 +434,21 @@ bool TpAttn::arm_peers(int il, int R, float* d_q_dst_gpu0, const RopeTable& rope
                 return false;
             }
             PeerCtrl* ctrl = peer_d_ctrl_[(size_t) r];
-            // Phase 1: q_b + RoPE -> posted P2P copy into GPU 0's q_ -> signal done_qb
+            // Phase 1: q_b -> fused RoPE + posted P2P copy into GPU 0's q_ -> signal done_qb
             tp_attn_kernels::wait_next_word(&ctrl->go_qb, &ctrl->seen_qb, d_abort_[(size_t) r], st);
             kernels::native_mmvq(kMxfp8Type, qb_[(size_t) r][(size_t) il], peer_d_qr_q8_[(size_t) r],
                                  peer_d_q_local_[(size_t) r], kAttnQRank, H * kAttnHeadDim, R, st);
-            rope_rows(peer_d_q_local_[(size_t) r], R * H, kAttnHeadDim, H, peer_d_qpos_[(size_t) r], rope, false, st);
-            tp_attn_kernels::copy_q_local(peer_d_q_local_[(size_t) r], d_q_dst_gpu0, R, H, r * H, st);
+            tp_attn_kernels::rope_and_copy_q_local(peer_d_q_local_[(size_t) r], d_q_dst_gpu0, peer_d_qpos_[(size_t) r],
+                                                   rope, R, H, r * H, st);
             tp_attn_kernels::signal_seen(&d_ctrl0_->done_qb[r - 1], &ctrl->seen_qb, st);
 
-            // Phase 2: grouped wo_a -> Q8_1 -> wo_b -> posted P2P copy into GPU 0's out_partial -> signal done_out
+            // Phase 2: grouped wo_a -> Q8_1 -> wo_b writing directly P2P into GPU 0's out_partial -> signal done_out
             tp_attn_kernels::wait_next_word(&ctrl->go_out, &ctrl->seen_out, d_abort_[(size_t) r], st);
             kernels::native_mxfp8_mmvq_grouped(oa_[(size_t) r][(size_t) il], peer_d_attn_q8_[(size_t) r],
                                                peer_d_oa_[(size_t) r], kAttnGroupIn, kAttnOutRank, G, R, st);
             kernels::native_quantize_q8_1(peer_d_oa_[(size_t) r], peer_d_oa_q8_[(size_t) r], oa_width, R, st);
             kernels::native_mmvq(kMxfp8Type, ob_[(size_t) r][(size_t) il], peer_d_oa_q8_[(size_t) r],
-                                 peer_d_out_local_[(size_t) r], oa_width, kAttnEmbd, R, st);
-            tp_attn_kernels::copy_1d_f4(peer_d_out_local_[(size_t) r], d_out_partial_[(size_t) r],
-                                        (int64_t) R * kAttnEmbd, st);
+                                 d_out_partial_[(size_t) r], oa_width, kAttnEmbd, R, st);
             tp_attn_kernels::signal_seen(&d_ctrl0_->done_out[r - 1], &ctrl->seen_out, st);
 
             cudaGraph_t g = nullptr;
@@ -507,8 +505,8 @@ bool TpAttn::prepare_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, 
             tp_attn_kernels::wait_next_word(&ctrl->go_qb, &ctrl->seen_qb, d_abort_[(size_t) r], st);
             kernels::native_mmvq(kMxfp8Type, qb_[(size_t) r][(size_t) il], peer_d_qr_q8_[(size_t) r],
                                  peer_d_q_local_[(size_t) r], kAttnQRank, H * kAttnHeadDim, R, st);
-            rope_rows(peer_d_q_local_[(size_t) r], R * H, kAttnHeadDim, H, peer_d_qpos_[(size_t) r], rope, false, st);
-            tp_attn_kernels::copy_q_local(peer_d_q_local_[(size_t) r], d_q_dst_gpu0, R, H, r * H, st);
+            tp_attn_kernels::rope_and_copy_q_local(peer_d_q_local_[(size_t) r], d_q_dst_gpu0, peer_d_qpos_[(size_t) r],
+                                                   rope, R, H, r * H, st);
             tp_attn_kernels::signal_seen(&d_ctrl0_->done_qb[r - 1], &ctrl->seen_qb, st);
 
             tp_attn_kernels::wait_next_word(&ctrl->go_out, &ctrl->seen_out, d_abort_[(size_t) r], st);
@@ -516,9 +514,7 @@ bool TpAttn::prepare_window(int R, float* d_q_dst_gpu0, const RopeTable& rope0, 
                                                peer_d_oa_[(size_t) r], kAttnGroupIn, kAttnOutRank, G, R, st);
             kernels::native_quantize_q8_1(peer_d_oa_[(size_t) r], peer_d_oa_q8_[(size_t) r], oa_width, R, st);
             kernels::native_mmvq(kMxfp8Type, ob_[(size_t) r][(size_t) il], peer_d_oa_q8_[(size_t) r],
-                                 peer_d_out_local_[(size_t) r], oa_width, kAttnEmbd, R, st);
-            tp_attn_kernels::copy_1d_f4(peer_d_out_local_[(size_t) r], d_out_partial_[(size_t) r],
-                                        (int64_t) R * kAttnEmbd, st);
+                                 d_out_partial_[(size_t) r], oa_width, kAttnEmbd, R, st);
             tp_attn_kernels::signal_seen(&d_ctrl0_->done_out[r - 1], &ctrl->seen_out, st);
         }
         cudaGraph_t g = nullptr;
@@ -580,8 +576,7 @@ void TpAttn::enqueue_qb_rank0(int il, int R, const void* d_qr_q8, const int32_t*
                                         stream);
     const int H = heads_per_rank_;
     kernels::native_mmvq(kMxfp8Type, qb_[0][(size_t) il], d_qr_q8, d_q_local0_, kAttnQRank, H * kAttnHeadDim, R, stream);
-    rope_rows(d_q_local0_, R * H, kAttnHeadDim, H, d_qpos, rope, false, stream);
-    tp_attn_kernels::copy_q_local(d_q_local0_, d_q_dst_gpu0, R, H, 0, stream);
+    tp_attn_kernels::rope_and_copy_q_local(d_q_local0_, d_q_dst_gpu0, d_qpos, rope, R, H, 0, stream);
     tp_attn_kernels::wait_done_mask(d_ctrl0_->done_qb, &d_ctrl0_->seq_qb, peer_mask_, d_abort_[0], stream);
 }
 

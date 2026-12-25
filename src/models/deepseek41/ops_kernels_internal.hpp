@@ -137,6 +137,7 @@ struct CardScratch {
     uint32_t peer_join_seq = 0;                      // the value d_peer_join words were last armed with
     int pending_pump = 0;                            // deferred promotion pieces to pump during next layer's head_g_
     bool tp_win_armed = false;                       // true while TpAttn's 40-layer peer window graph is active
+    uint32_t tp_win_seen[kMaxRows + 1] = {};         // window occurrences per row count (gate 40-layer capture for rare bs2 shapes)
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     ~CardScratch() {
