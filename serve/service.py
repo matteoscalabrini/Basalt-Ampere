@@ -472,9 +472,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 asked = not over
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
-                        if (hold.armed and not cancel.is_set() and not (wrap or opens or ended_thinking or resumed
-                                                                     or quoted) and parser.state == "content"
-                                and (stops is None or stops.hit is None) and not cancel.is_set()):
+                        unclosed = (hold.armed and not hold.calls and parser.state == "call"
+                                    and finish == "stop" and stops is None and not pass_hit_cap and markup_retried is None)
+                        if ((unclosed or (hold.armed and parser.state == "content")) and not cancel.is_set()
+                                and not (wrap or opens or ended_thinking or resumed or quoted)
+                                and (stops is None or stops.hit is None)):
                             # The reply may end in tool-call markup the parser read as no call (a name that is no tool,
                             # a block cut off, a block inside a code fence the reply left open).  Read the rest of the
                             # output here, as the end would: a whole call there goes out as one; a reply that ends in
