@@ -288,7 +288,7 @@ void SessionRequest::retain_image() {
 }
 
 void SessionRequest::prompt_sfx_begin() {
-    const bool eligible = rt_.sfx && (!in_slot || solo_req) && !req_decode_only && max_new > 0 &&
+    const bool eligible = rt_.sfx && (!in_slot || solo_req) && max_new > 0 &&
                           n - read_from >= 1024 && !ids32.empty();
     const int32_t* const data = ids32.data();
     const size_t count = ids32.size();
