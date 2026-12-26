@@ -369,13 +369,15 @@ class TestSseBurstDrain(unittest.TestCase):
             def __init__(self):
                 self.engine = self._Eng()
                 self.dialect = type("D", (), {
+                    "late_system": False,
                     "openai_to_messages": staticmethod(lambda req: ([], [], {})),
                     "forced_opening": staticmethod(lambda *a: ""),
                     "format_kwargs": staticmethod(lambda *a: {}),
                 })()
                 self.monitor = type("M", (), {"capture": staticmethod(lambda g, k: g)})()
 
-            chat_tools = Service.chat_tools
+            def chat_tools(self, *a, **kw):
+                return []
 
             def require_grammar(self, fmt):
                 pass

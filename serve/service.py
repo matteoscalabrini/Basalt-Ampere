@@ -387,8 +387,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         and not one_call
                                         and not (phase_thinking and not phase_stopped)
                                         and not budget
-                                        and not thinking_closed
-                                        and not rejected
                                         and state0 in ("content", "reasoning")
                                         and not parser.buf
                                         and not detok.pending()

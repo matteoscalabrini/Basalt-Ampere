@@ -156,6 +156,9 @@ class EngineSolo:
                     lp = logprob_line(line.split()[1:])
                     continue
                 if line.startswith("T "):
+                    end_read = getattr(self, "_end_read", None)
+                    if end_read is not None:
+                        end_read()
                     clock.token()
                     if cancel.is_set():
                         return
