@@ -96,9 +96,19 @@ __device__ __forceinline__ uint32_t e2m1_e4m3x4(uint32_t x) {
 }
 #endif
 
-__device__ __forceinline__ float ue8m0_f(unsigned u) {
-    if (u == 0xFFu) return 0.0f;
-    return u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(u << 23);
+/// Branchless UE8M0 (2^(u - 127)) scale decode: moves scale byte straight into IEEE float exponent.
+/// 0 -> 2^-127 (subnormal), 0xFF (NaN sentinel) -> 0.0f. Identical to ue8m0_f() for all 256 values.
+__device__ __forceinline__ float ue8m0_byte(unsigned u) {
+    const unsigned e = (u << 23) & 0x7F800000u;
+    return __uint_as_float(e == 0x7F800000u ? 0u : max(e, 0x00400000u));
+}
+
+template <int KS>
+__device__ __forceinline__ float ue8m0_at(unsigned w) {
+    unsigned e;
+    if constexpr (KS == 3) e = (w >> 1) & 0x7F800000u;
+    else e = (w << (23 - 8 * KS)) & 0x7F800000u;
+    return __uint_as_float(e == 0x7F800000u ? 0u : max(e, 0x00400000u));
 }
 
 // Fast exact sm_86 conversions for 142 TFLOP/s per-32-block FP16-accum MMA (mma.m16n8k16.f16):
@@ -481,8 +491,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 float fa0[4], fa1[4];
 #pragma unroll
                 for (int mt = 0; mt < 4; ++mt) {
-                    fa0[mt] = ue8m0_f((sfa_lo[mt] >> (KS * 8)) & 0xFFu);
-                    fa1[mt] = ue8m0_f((sfa_hi[mt] >> (KS * 8)) & 0xFFu);
+                    fa0[mt] = ue8m0_at<KS>(sfa_lo[mt]);
+                    fa1[mt] = ue8m0_at<KS>(sfa_hi[mt]);
                 }
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
@@ -498,8 +508,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                         b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
                         b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
                     }
-                    const float fb0 = ue8m0_f((sfb0[r] >> (KS * 8)) & 0xFFu);
-                    const float fb1 = ue8m0_f((sfb1[r] >> (KS * 8)) & 0xFFu);
+                    const float fb0 = ue8m0_at<KS>(sfb0[r]);
+                    const float fb1 = ue8m0_at<KS>(sfb1[r]);
 #pragma unroll
                     for (int mt = 0; mt < 4; ++mt) {
                         float d[4] = {};
@@ -545,8 +555,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                         b16[r][2] = e4m3x2_half2_div4(b1);
                         b16[r][3] = e4m3x2_half2_div4(b1 >> 16);
                     }
-                    fb0[r] = ue8m0_f((sfb0[r] >> sh) & 0xFFu);
-                    fb1[r] = ue8m0_f((sfb1[r] >> sh) & 0xFFu);
+                    fb0[r] = ue8m0_byte(sfb0[r] >> sh);
+                    fb1[r] = ue8m0_byte(sfb1[r] >> sh);
                 }
 #pragma unroll
                 for (int mt = 0; mt < 4; ++mt) {
@@ -557,8 +567,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                                                e4m3x2_half2_div256(araw[0] >> 16), e4m3x2_half2_div256(araw[1] >> 16)};
                     const unsigned a16_1[4] = {e4m3x2_half2_div256(araw[2]), e4m3x2_half2_div256(araw[3]),
                                                e4m3x2_half2_div256(araw[2] >> 16), e4m3x2_half2_div256(araw[3] >> 16)};
-                    const float fa0 = ue8m0_f((sfa_lo[mt] >> sh) & 0xFFu) * kScaleUndo;
-                    const float fa1 = ue8m0_f((sfa_hi[mt] >> sh) & 0xFFu) * kScaleUndo;
+                    const float fa0 = ue8m0_byte(sfa_lo[mt] >> sh) * kScaleUndo;
+                    const float fa1 = ue8m0_byte(sfa_hi[mt] >> sh) * kScaleUndo;
 #pragma unroll
                     for (int r = 0; r < 4; ++r) {
                         uint32_t d[2] = {0u, 0u};
